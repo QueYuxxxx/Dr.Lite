@@ -41,3 +41,13 @@ npx tauri dev
 cd drcom-client
 npx tauri build --no-bundle
 ```
+
+## 致谢与参考
+
+本项目在协议研究与实现过程中参考了以下开源项目，特此致谢：
+
+- [muzhiyun/xsyudogcom](https://github.com/muzhiyun/xsyudogcom) — 西安石油大学 Dr.COM 相关脚本与协议资料
+- [drcom-generic](https://github.com/drcoms/drcom-generic) — Dr.COM 通用开源协议研究项目
+
+> 本工具采用 Rust 从零独立实现，仅供本校同学学习交流与正常接入校园网使用。
+
