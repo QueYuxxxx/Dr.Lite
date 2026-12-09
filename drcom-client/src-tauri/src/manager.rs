@@ -1,0 +1,1037 @@
+use crate::netcheck::{local_hostname, NetChecker, NetworkAdapterInfo, ProbeKind, ProbeResult};
+use crate::protocol::{AuthMode, AuthProvider, LoginCredentials, ProtocolError};
+use chrono::Local;
+use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::net::{Ipv4Addr, Ipv6Addr};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::sync::{mpsc, Mutex, RwLock};
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum ConnectionState {
+    Disconnected,
+    PortConflict,
+    Authenticating,
+    Probing,
+    Online,
+    Reconnecting,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClientSnapshot {
+    pub state: ConnectionState,
+    pub status_text: String,
+    pub server_ip: String,
+    pub client_ip: Option<String>,
+    pub client_ipv6: Option<String>,
+    pub mac: Option<String>,
+    pub adapter_name: Option<String>,
+    pub active_mode: Option<String>,
+    pub online_seconds: u64,
+    pub last_heartbeat_at: Option<String>,
+    pub last_probe: Option<ProbeResult>,
+    pub last_error: Option<String>,
+}
+
+impl Default for ClientSnapshot {
+    fn default() -> Self {
+        Self {
+            state: ConnectionState::Disconnected,
+            status_text: "未连接".to_string(),
+            server_ip: "192.168.255.249".to_string(),
+            client_ip: None,
+            client_ipv6: None,
+            mac: None,
+            adapter_name: None,
+            active_mode: None,
+            online_seconds: 0,
+            last_heartbeat_at: None,
+            last_probe: None,
+            last_error: None,
+        }
+    }
+}
+
+pub trait EventSink: Send + Sync {
+    fn on_snapshot(&self, snapshot: &ClientSnapshot);
+    fn on_log(&self, line: &str);
+}
+
+pub struct NoopSink;
+impl EventSink for NoopSink {
+    fn on_snapshot(&self, _snapshot: &ClientSnapshot) {}
+    fn on_log(&self, _line: &str) {}
+}
+
+#[derive(Debug)]
+pub enum ManagerCmd {
+    Login {
+        creds: LoginCredentials,
+        auto_reconnect: bool,
+        adapter_name: String,
+        selected_adapter: Option<String>,
+    },
+    Logout,
+    ProbeNow,
+}
+
+#[derive(Debug, Clone)]
+pub struct ProbePolicy {
+    pub max_attempts: usize,
+    pub interval: Duration,
+    pub initial_keepalive_delay: Duration,
+}
+
+impl Default for ProbePolicy {
+    fn default() -> Self {
+        Self {
+            max_attempts: 15,
+            interval: Duration::from_secs(2),
+            initial_keepalive_delay: Duration::from_millis(200),
+        }
+    }
+}
+
+pub struct ConnectionManager {
+    snapshot: Arc<RwLock<ClientSnapshot>>,
+    logs: Arc<RwLock<VecDeque<String>>>,
+    cmd_tx: mpsc::Sender<ManagerCmd>,
+}
+
+impl ConnectionManager {
+    pub fn spawn<P, N, S>(provider: P, net_checker: N, sink: S) -> Self
+    where
+        P: AuthProvider + 'static,
+        N: NetChecker + 'static,
+        S: EventSink + 'static,
+    {
+        Self::spawn_with_options(provider, net_checker, sink, None, ProbePolicy::default())
+    }
+
+    pub fn spawn_with_options<P, N, S>(
+        provider: P,
+        net_checker: N,
+        sink: S,
+        log_file: Option<PathBuf>,
+        probe_policy: ProbePolicy,
+    ) -> Self
+    where
+        P: AuthProvider + 'static,
+        N: NetChecker + 'static,
+        S: EventSink + 'static,
+    {
+        let snapshot = Arc::new(RwLock::new(ClientSnapshot::default()));
+        let logs = Arc::new(RwLock::new(VecDeque::with_capacity(300)));
+        let (cmd_tx, cmd_rx) = mpsc::channel(32);
+
+        let actor = ManagerActor {
+            provider: Mutex::new(provider),
+            net_checker,
+            sink,
+            snapshot: snapshot.clone(),
+            logs: logs.clone(),
+            log_file,
+            probe_policy,
+            active_creds: None,
+            last_auth_mode: None,
+            selected_adapter: None,
+            auto_reconnect: true,
+            online_since: None,
+            consecutive_probe_failures: 0,
+            reconnect_attempt: 0,
+            next_reconnect_at: None,
+        };
+
+        tokio::spawn(actor.run(cmd_rx));
+
+        Self {
+            snapshot,
+            logs,
+            cmd_tx,
+        }
+    }
+
+    pub async fn get_snapshot(&self) -> ClientSnapshot {
+        self.snapshot.read().await.clone()
+    }
+
+    pub async fn get_logs(&self) -> Vec<String> {
+        self.logs.read().await.iter().cloned().collect()
+    }
+
+    pub async fn send(&self, cmd: ManagerCmd) -> Result<(), String> {
+        self.cmd_tx
+            .send(cmd)
+            .await
+            .map_err(|e| format!("发送控制指令失败: {e}"))
+    }
+}
+
+struct ManagerActor<P, N, S> {
+    provider: Mutex<P>,
+    net_checker: N,
+    sink: S,
+    snapshot: Arc<RwLock<ClientSnapshot>>,
+    logs: Arc<RwLock<VecDeque<String>>>,
+    log_file: Option<PathBuf>,
+    probe_policy: ProbePolicy,
+    active_creds: Option<LoginCredentials>,
+    last_auth_mode: Option<AuthMode>,
+    selected_adapter: Option<String>,
+    auto_reconnect: bool,
+    online_since: Option<Instant>,
+    consecutive_probe_failures: u32,
+    reconnect_attempt: u32,
+    next_reconnect_at: Option<Instant>,
+}
+
+impl<P: AuthProvider, N: NetChecker, S: EventSink> ManagerActor<P, N, S> {
+    async fn run(mut self, mut cmd_rx: mpsc::Receiver<ManagerCmd>) {
+        let mut keepalive_interval = tokio::time::interval(Duration::from_secs(20));
+        let mut probe_interval = tokio::time::interval(Duration::from_secs(30));
+        let mut ui_interval = tokio::time::interval(Duration::from_secs(1));
+
+        loop {
+            tokio::select! {
+                Some(cmd) = cmd_rx.recv() => {
+                    self.handle_cmd(cmd).await;
+                }
+                _ = keepalive_interval.tick() => {
+                    self.on_keepalive_tick().await;
+                }
+                _ = probe_interval.tick() => {
+                    self.on_probe_tick().await;
+                }
+                _ = ui_interval.tick() => {
+                    self.on_ui_tick().await;
+                }
+            }
+        }
+    }
+
+    async fn handle_cmd(&mut self, cmd: ManagerCmd) {
+        match cmd {
+            ManagerCmd::Login {
+                creds,
+                auto_reconnect,
+                adapter_name,
+                selected_adapter,
+            } => {
+                self.auto_reconnect = auto_reconnect;
+                self.selected_adapter = selected_adapter;
+                self.last_auth_mode = Some(creds.auth_mode);
+                self.active_creds = Some(creds.clone());
+                self.reconnect_attempt = 0;
+                self.next_reconnect_at = None;
+                let is_wireless = creds.auth_mode == AuthMode::Wireless;
+                self.update_snapshot(|s| {
+                    s.server_ip = creds.server_ip.to_string();
+                    s.client_ip = Some(creds.client_ip.to_string());
+                    s.mac = Some(
+                        creds
+                            .mac
+                            .iter()
+                            .map(|b| format!("{b:02X}"))
+                            .collect::<Vec<_>>()
+                            .join(":"),
+                    );
+                    s.adapter_name = Some(adapter_name);
+                    s.last_error = None;
+                    if is_wireless {
+                        s.last_heartbeat_at = None;
+                    }
+                })
+                .await;
+                self.perform_login(&creds).await;
+            }
+            ManagerCmd::Logout => {
+                self.auto_reconnect = false;
+                self.active_creds = None;
+                self.online_since = None;
+                self.consecutive_probe_failures = 0;
+                self.next_reconnect_at = None;
+                let is_wireless = self.last_auth_mode == Some(AuthMode::Wireless);
+                if is_wireless {
+                    self.log("已停止无线后台保活").await;
+                    self.update_snapshot(|s| {
+                        s.state = ConnectionState::Disconnected;
+                        s.status_text = "已停止保活".to_string();
+                        s.online_seconds = 0;
+                        s.last_error = None;
+                    })
+                    .await;
+                } else {
+                    let res = self.provider.lock().await.logout().await;
+                    match res {
+                        Ok(()) => self.log("AC 已确认注销 (0x04)，已释放 UDP/61440").await,
+                        Err(e) => {
+                            self.log(&format!("注销未获 AC 确认 ({e})，已释放本地 UDP/61440"))
+                                .await;
+                        }
+                    }
+                    self.update_snapshot(|s| {
+                        s.state = ConnectionState::Disconnected;
+                        s.status_text = "已注销".to_string();
+                        s.online_seconds = 0;
+                        s.last_error = None;
+                    })
+                    .await;
+                }
+            }
+            ManagerCmd::ProbeNow => {
+                let probe = self.net_checker.probe_http().await;
+                self.log(&format!("手动联网探测: {:?} - {}", probe.kind, probe.detail))
+                    .await;
+                self.update_snapshot(|s| {
+                    s.last_probe = Some(probe);
+                })
+                .await;
+            }
+        }
+    }
+
+    async fn perform_login(&mut self, creds: &LoginCredentials) {
+        let is_wireless = creds.auth_mode == AuthMode::Wireless;
+        self.update_snapshot(|s| {
+            s.state = ConnectionState::Authenticating;
+            s.status_text = "正在登录校园网...".to_string();
+            s.last_error = None;
+        })
+        .await;
+        if is_wireless {
+            self.log(&format!(
+                "开始无线门户登录: 账号={} SSID={} 本机IP={}",
+                creds.username, CAMPUS_WIFI_SSID, creds.client_ip
+            ))
+            .await;
+        } else {
+            self.log(&format!(
+                "开始有线登录: 账号={} 服务器={}:61440 本机IP={}",
+                creds.username, creds.server_ip, creds.client_ip
+            ))
+            .await;
+        }
+
+        let res = self.provider.lock().await.login(creds).await;
+        match res {
+            Ok(info) => {
+                if is_wireless {
+                    self.log("无线门户认证通过，正在探测外网连通性...").await;
+                } else {
+                    self.log("AC 认证报文通过，发送首轮保活并探测外网连通性...")
+                        .await;
+                }
+                self.update_snapshot(|s| {
+                    s.state = ConnectionState::Probing;
+                    s.status_text = "认证通过，正在探测外网连通性...".to_string();
+                    s.client_ipv6 = info.server_ipv6;
+                    s.active_mode = Some(info.mode_label);
+                })
+                .await;
+
+                if !is_wireless {
+                    if !self.probe_policy.initial_keepalive_delay.is_zero() {
+                        tokio::time::sleep(self.probe_policy.initial_keepalive_delay).await;
+                    }
+                    match self.provider.lock().await.keepalive_tick().await {
+                        Ok(()) => {
+                            self.log("已发送登录后首轮保活 (0xff + 0x07)").await;
+                            self.update_snapshot(|s| {
+                                s.last_heartbeat_at =
+                                    Some(Local::now().format("%H:%M:%S").to_string());
+                            })
+                            .await;
+                        }
+                        Err(e) => {
+                            self.log(&format!("登录后首轮保活异常: {e}")).await;
+                        }
+                    }
+                }
+
+                // AC firewall release can take 20-30s on XSYU
+                let mut online = false;
+                let mut last_probe: Option<ProbeResult> = None;
+                let max_attempts = self.probe_policy.max_attempts.max(1);
+                for attempt in 0..max_attempts {
+                    if attempt > 0 {
+                        tokio::time::sleep(self.probe_policy.interval).await;
+                    }
+                    if !is_wireless && attempt == 8 {
+                        if let Ok(()) = self.provider.lock().await.keepalive_tick().await {
+                            self.update_snapshot(|s| {
+                                s.last_heartbeat_at =
+                                    Some(Local::now().format("%H:%M:%S").to_string());
+                            })
+                            .await;
+                        }
+                    }
+                    let p = self.net_checker.probe_http().await;
+                    let is_ok = p.kind == ProbeKind::Online;
+                    if !is_ok && (attempt == 0 || attempt % 5 == 0 || attempt + 1 == max_attempts) {
+                        self.log(&format!(
+                            "外网探测 ({}/{}): {:?} - {}",
+                            attempt + 1,
+                            max_attempts,
+                            p.kind,
+                            p.detail
+                        ))
+                        .await;
+                    }
+                    last_probe = Some(p);
+                    if is_ok {
+                        online = true;
+                        break;
+                    }
+                }
+
+                if online {
+                    self.online_since = Some(Instant::now());
+                    self.consecutive_probe_failures = 0;
+                    self.reconnect_attempt = 0;
+                    self.log("外网 HTTP 探测成功（真实在线）").await;
+                    self.update_snapshot(|s| {
+                        s.state = ConnectionState::Online;
+                        s.status_text = "已在线".to_string();
+                        s.last_probe = last_probe;
+                        if !is_wireless {
+                            s.last_heartbeat_at = Some(Local::now().format("%H:%M:%S").to_string());
+                        }
+                    })
+                    .await;
+                } else {
+                    let reason = last_probe
+                        .as_ref()
+                        .map(|p| format!("外网探测未通过: {}", p.detail))
+                        .unwrap_or_else(|| "外网探测未通过".to_string());
+                    if is_wireless {
+                        self.log(&format!("无线门户返回成功但{reason}")).await;
+                    } else {
+                        self.log(&format!("AC 返回成功但{reason}")).await;
+                    }
+                    self.schedule_reconnect(&reason).await;
+                    self.update_snapshot(|s| {
+                        s.last_probe = last_probe;
+                    })
+                    .await;
+                }
+            }
+            Err(ProtocolError::PortInUse(port)) => {
+                let msg = format!(
+                    "UDP/{port} 已被占用，请先关闭官方 Dr.COM 客户端后再重试"
+                );
+                self.log(&msg).await;
+                self.active_creds = None; // Do not spin-reconnect on port conflict
+                self.online_since = None;
+                self.update_snapshot(|s| {
+                    s.state = ConnectionState::PortConflict;
+                    s.status_text = format!("端口 UDP/{port} 冲突");
+                    s.last_error = Some(msg);
+                    s.online_seconds = 0;
+                })
+                .await;
+            }
+            Err(e) => {
+                let msg = e.to_string();
+                self.log(&format!("登录失败: {msg}")).await;
+                if self.auto_reconnect {
+                    self.schedule_reconnect(&msg).await;
+                } else {
+                    self.update_snapshot(|s| {
+                        s.state = ConnectionState::Disconnected;
+                        s.status_text = "登录失败".to_string();
+                        s.last_error = Some(msg);
+                    })
+                    .await;
+                }
+            }
+        }
+    }
+
+    async fn on_keepalive_tick(&mut self) {
+        if self.last_auth_mode == Some(AuthMode::Wireless) {
+            return;
+        }
+        let state = self.snapshot.read().await.state.clone();
+        if !matches!(state, ConnectionState::Online | ConnectionState::Probing) {
+            return;
+        }
+        let res = self.provider.lock().await.keepalive_tick().await;
+        match res {
+            Ok(()) => {
+                self.update_snapshot(|s| {
+                    s.last_heartbeat_at = Some(Local::now().format("%H:%M:%S").to_string());
+                })
+                .await;
+            }
+            Err(e) => {
+                self.log(&format!("心跳异常: {e}")).await;
+                if self.auto_reconnect {
+                    self.schedule_reconnect("心跳失败").await;
+                }
+            }
+        }
+    }
+
+    async fn on_probe_tick(&mut self) {
+        let state = self.snapshot.read().await.state.clone();
+        if state != ConnectionState::Online {
+            return;
+        }
+        let probe = self.net_checker.probe_http().await;
+        let ok = probe.kind == ProbeKind::Online;
+        self.update_snapshot(|s| {
+            s.last_probe = Some(probe.clone());
+        })
+        .await;
+
+        if ok {
+            self.consecutive_probe_failures = 0;
+        } else {
+            self.consecutive_probe_failures += 1;
+            self.log(&format!(
+                "外网探测异常 ({}/2): {:?}",
+                self.consecutive_probe_failures, probe.kind
+            ))
+            .await;
+            if self.consecutive_probe_failures >= 2 && self.auto_reconnect {
+                self.log("检测到连续掉线/假在线，准备自动重连...").await;
+                let _ = self.provider.lock().await.logout().await;
+                self.schedule_reconnect("真实外网探测连续失败").await;
+            }
+        }
+    }
+
+    async fn on_ui_tick(&mut self) {
+        if let Some(since) = self.online_since {
+            let secs = since.elapsed().as_secs();
+            self.update_snapshot(|s| {
+                s.online_seconds = secs;
+            })
+            .await;
+        }
+
+        if let Some(when) = self.next_reconnect_at {
+            if Instant::now() >= when {
+                self.next_reconnect_at = None;
+                if let Some(mut creds) = self.active_creds.clone() {
+                    let adapters = self.net_checker.active_adapters();
+                    let picked = pick_adapter_for_mode(
+                        &adapters,
+                        self.selected_adapter.as_deref(),
+                        creds.auth_mode,
+                    );
+
+                    let Some(adapter) = picked else {
+                        if creds.auth_mode == AuthMode::Wireless {
+                            let _ = crate::wifi::connect_wifi(CAMPUS_WIFI_SSID);
+                            self.log(
+                                "重连等待：未检测到已连校园 Wi-Fi，已尝试自动连接 XSYU_WLAN，稍后重试",
+                            )
+                            .await;
+                            self.schedule_reconnect("等待连接 XSYU_WLAN 并获取 IPv4").await;
+                        } else {
+                            self.log("重连等待：当前尚未获取到有效 IPv4，稍后重试").await;
+                            self.schedule_reconnect("等待网卡获取 IPv4").await;
+                        }
+                        return;
+                    };
+
+                    if let Some(ip_str) = adapter.ipv4.as_deref() {
+                        if let Ok(new_ip) = ip_str.parse::<Ipv4Addr>() {
+                            let new_ip6 = adapter
+                                .ipv6
+                                .as_deref()
+                                .and_then(|s| s.parse::<Ipv6Addr>().ok());
+                            if new_ip != creds.client_ip
+                                || adapter.mac_bytes != creds.mac
+                                || (creds.ipv6_enabled && new_ip6 != creds.client_ipv6)
+                            {
+                                self.log(&format!(
+                                    "重连前检测到网卡地址更新: {} -> {} (MAC={})",
+                                    creds.client_ip, new_ip, adapter.mac
+                                ))
+                                .await;
+                                creds.client_ip = new_ip;
+                                creds.mac = adapter.mac_bytes;
+                                creds.client_ipv6 = new_ip6;
+                                self.active_creds = Some(creds.clone());
+                                let new_mac_str = adapter.mac.clone();
+                                let new_adapter_name = adapter.name.clone();
+                                let new_ip6_str = adapter.ipv6.clone();
+                                self.update_snapshot(|s| {
+                                    s.client_ip = Some(new_ip.to_string());
+                                    s.client_ipv6 = new_ip6_str;
+                                    s.mac = Some(new_mac_str);
+                                    s.adapter_name = Some(new_adapter_name);
+                                })
+                                .await;
+                            }
+                        }
+                    }
+
+                    self.perform_login(&creds).await;
+                }
+            }
+        }
+    }
+
+    async fn schedule_reconnect(&mut self, reason: &str) {
+        self.online_since = None;
+        self.reconnect_attempt = self.reconnect_attempt.saturating_add(1);
+        let backoff_secs = match self.reconnect_attempt {
+            1 => 3,
+            2 => 8,
+            3 => 15,
+            4 => 30,
+            _ => 60,
+        };
+        self.next_reconnect_at = Some(Instant::now() + Duration::from_secs(backoff_secs));
+        let msg = format!("{reason}，{backoff_secs} 秒后第 {} 次重连", self.reconnect_attempt);
+        self.log(&msg).await;
+        self.update_snapshot(|s| {
+            s.state = ConnectionState::Reconnecting;
+            s.status_text = format!("等待重连 ({backoff_secs}s)...");
+            s.online_seconds = 0;
+            s.last_error = Some(reason.to_string());
+        })
+        .await;
+    }
+
+    async fn update_snapshot(&self, f: impl FnOnce(&mut ClientSnapshot)) {
+        let mut guard = self.snapshot.write().await;
+        f(&mut guard);
+        self.sink.on_snapshot(&guard);
+    }
+
+    async fn log(&self, msg: &str) {
+        let line = format!("[{}] {}", Local::now().format("%H:%M:%S"), msg);
+        {
+            let mut guard = self.logs.write().await;
+            if guard.len() >= 300 {
+                guard.pop_front();
+            }
+            guard.push_back(line.clone());
+        }
+        if let Some(ref path) = self.log_file {
+            if let Some(parent) = path.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            if let Ok(meta) = fs::metadata(path) {
+                if meta.len() > 1024 * 1024 {
+                    let _ = fs::write(path, b"");
+                }
+            }
+            if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path) {
+                let _ = writeln!(f, "{line}");
+            }
+        }
+        self.sink.on_log(&line);
+    }
+}
+
+pub const CAMPUS_WIFI_SSID: &str = "XSYU_WLAN";
+
+pub fn pick_adapter_for_mode<'a>(
+    adapters: &'a [NetworkAdapterInfo],
+    selected: Option<&str>,
+    auth_mode: AuthMode,
+) -> Option<&'a NetworkAdapterInfo> {
+    if let Some(target) = selected {
+        if let Some(found) = adapters.iter().find(|a| a.name == target && a.ipv4.is_some()) {
+            return Some(found);
+        }
+    }
+    match auth_mode {
+        AuthMode::Wired => adapters.iter().find(|a| a.is_ethernet && a.ipv4.is_some()),
+        AuthMode::Wireless => adapters.iter().find(|a| a.is_wifi && a.ipv4.is_some()),
+    }
+}
+
+pub fn build_credentials(
+    username: String,
+    password: String,
+    server_ip: Ipv4Addr,
+    adapter: &NetworkAdapterInfo,
+    ipv6_enabled: bool,
+    auth_mode: AuthMode,
+) -> Result<LoginCredentials, String> {
+    let ip_str = adapter
+        .ipv4
+        .as_deref()
+        .ok_or_else(|| "当前网卡没有有效的 IPv4 地址".to_string())?;
+    let client_ip: Ipv4Addr = ip_str
+        .parse()
+        .map_err(|_| format!("无效的 IPv4 地址: {ip_str}"))?;
+    let client_ipv6 = adapter
+        .ipv6
+        .as_deref()
+        .and_then(|s| s.parse::<Ipv6Addr>().ok());
+    let wifi_ssid = if auth_mode == AuthMode::Wireless {
+        Some(CAMPUS_WIFI_SSID.to_string())
+    } else {
+        None
+    };
+
+    Ok(LoginCredentials {
+        username,
+        password,
+        server_ip,
+        client_ip,
+        mac: adapter.mac_bytes,
+        hostname: local_hostname(),
+        primary_dns: Ipv4Addr::new(114, 114, 114, 114),
+        adapter_num: 0x02,
+        ipv6_enabled,
+        client_ipv6,
+        auth_mode,
+        is_wifi_adapter: adapter.is_wifi,
+        portal_url: None,
+        wifi_ssid,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::netcheck::BoxFuture as NetBoxFuture;
+    use crate::protocol::{BoxFuture as ProtoBoxFuture, LoginSessionInfo};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    struct MockProvider {
+        port_busy: Arc<AtomicBool>,
+        login_calls: Arc<AtomicUsize>,
+        keepalive_calls: Arc<AtomicUsize>,
+        logout_calls: Arc<AtomicUsize>,
+    }
+
+    impl AuthProvider for MockProvider {
+        fn name(&self) -> &'static str {
+            "MockDrcom"
+        }
+        fn login<'a>(
+            &'a mut self,
+            creds: &'a LoginCredentials,
+        ) -> ProtoBoxFuture<'a, Result<LoginSessionInfo, ProtocolError>> {
+            Box::pin(async move {
+                self.login_calls.fetch_add(1, Ordering::SeqCst);
+                if self.port_busy.load(Ordering::SeqCst) {
+                    return Err(ProtocolError::PortInUse(61440));
+                }
+                Ok(LoginSessionInfo {
+                    server_ip: creds.server_ip,
+                    client_ip: creds.client_ip,
+                    server_ipv6: None,
+                    mode_label: "Mock".to_string(),
+                })
+            })
+        }
+        fn keepalive_tick<'a>(&'a mut self) -> ProtoBoxFuture<'a, Result<(), ProtocolError>> {
+            Box::pin(async move {
+                self.keepalive_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            })
+        }
+        fn logout<'a>(&'a mut self) -> ProtoBoxFuture<'a, Result<(), ProtocolError>> {
+            Box::pin(async move {
+                self.logout_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            })
+        }
+    }
+
+    struct MockNetChecker {
+        online: Arc<AtomicBool>,
+        current_ip: Arc<std::sync::Mutex<String>>,
+    }
+
+    impl MockNetChecker {
+        fn new(online: Arc<AtomicBool>, ip: &str) -> Self {
+            Self {
+                online,
+                current_ip: Arc::new(std::sync::Mutex::new(ip.to_string())),
+            }
+        }
+    }
+
+    impl NetChecker for MockNetChecker {
+        fn active_adapters(&self) -> Vec<NetworkAdapterInfo> {
+            let ip = self.current_ip.lock().unwrap().clone();
+            vec![NetworkAdapterInfo {
+                name: "以太网".to_string(),
+                description: "Mock Ethernet".to_string(),
+                if_type: 6,
+                ipv4: Some(ip),
+                ipv6: None,
+                mac: "00:01:02:03:04:05".to_string(),
+                mac_bytes: [0, 1, 2, 3, 4, 5],
+                is_ethernet: true,
+                is_wifi: false,
+            }]
+        }
+
+        fn probe_http(&self) -> NetBoxFuture<'_, ProbeResult> {
+            Box::pin(async move {
+                if self.online.load(Ordering::SeqCst) {
+                    ProbeResult {
+                        kind: ProbeKind::Online,
+                        latency_ms: Some(12),
+                        detail: "OK".to_string(),
+                        portal_url: None,
+                    }
+                } else {
+                    ProbeResult {
+                        kind: ProbeKind::Portal,
+                        latency_ms: Some(8),
+                        detail: "Portal".to_string(),
+                        portal_url: None,
+                    }
+                }
+            })
+        }
+    }
+
+    fn dummy_creds() -> LoginCredentials {
+        LoginCredentials {
+            username: "202600000001".to_string(),
+            password: "pw".to_string(),
+            server_ip: Ipv4Addr::new(192, 168, 255, 249),
+            client_ip: Ipv4Addr::new(10, 6, 25, 21),
+            mac: [0, 1, 2, 3, 4, 5],
+            hostname: "TEST-HOST".to_string(),
+            primary_dns: Ipv4Addr::new(114, 114, 114, 114),
+            adapter_num: 0x02,
+            ipv6_enabled: false,
+            client_ipv6: None,
+            auth_mode: AuthMode::Wired,
+            is_wifi_adapter: false,
+            portal_url: None,
+            wifi_ssid: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn login_probe_online_and_logout_flow() {
+        let port_busy = Arc::new(AtomicBool::new(false));
+        let online = Arc::new(AtomicBool::new(true));
+        let login_calls = Arc::new(AtomicUsize::new(0));
+        let keepalive_calls = Arc::new(AtomicUsize::new(0));
+        let logout_calls = Arc::new(AtomicUsize::new(0));
+
+        let mgr = ConnectionManager::spawn_with_options(
+            MockProvider {
+                port_busy: port_busy.clone(),
+                login_calls: login_calls.clone(),
+                keepalive_calls: keepalive_calls.clone(),
+                logout_calls: logout_calls.clone(),
+            },
+            MockNetChecker::new(online.clone(), "10.6.25.21"),
+            NoopSink,
+            None,
+            ProbePolicy {
+                max_attempts: 2,
+                interval: Duration::from_millis(10),
+                initial_keepalive_delay: Duration::from_millis(10),
+            },
+        );
+
+        mgr.send(ManagerCmd::Login {
+            creds: dummy_creds(),
+            auto_reconnect: true,
+            adapter_name: "以太网".to_string(),
+            selected_adapter: None,
+        })
+        .await
+        .unwrap();
+
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let snap = mgr.get_snapshot().await;
+        assert_eq!(snap.state, ConnectionState::Online);
+        assert_eq!(login_calls.load(Ordering::SeqCst), 1);
+        assert!(keepalive_calls.load(Ordering::SeqCst) >= 1);
+
+        mgr.send(ManagerCmd::Logout).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let snap2 = mgr.get_snapshot().await;
+        assert_eq!(snap2.state, ConnectionState::Disconnected);
+        assert_eq!(logout_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn port_conflict_transitions_to_port_conflict_state() {
+        let mgr = ConnectionManager::spawn(
+            MockProvider {
+                port_busy: Arc::new(AtomicBool::new(true)),
+                login_calls: Arc::new(AtomicUsize::new(0)),
+                keepalive_calls: Arc::new(AtomicUsize::new(0)),
+                logout_calls: Arc::new(AtomicUsize::new(0)),
+            },
+            MockNetChecker::new(Arc::new(AtomicBool::new(true)), "10.6.25.21"),
+            NoopSink,
+        );
+
+        mgr.send(ManagerCmd::Login {
+            creds: dummy_creds(),
+            auto_reconnect: true,
+            adapter_name: "以太网".to_string(),
+            selected_adapter: None,
+        })
+        .await
+        .unwrap();
+
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let snap = mgr.get_snapshot().await;
+        assert_eq!(snap.state, ConnectionState::PortConflict);
+        assert!(snap.last_error.unwrap_or_default().contains("61440"));
+    }
+
+    struct FlakyIpRecordingProvider {
+        fail_first: Arc<AtomicBool>,
+        seen_ips: Arc<std::sync::Mutex<Vec<Ipv4Addr>>>,
+    }
+
+    impl AuthProvider for FlakyIpRecordingProvider {
+        fn name(&self) -> &'static str {
+            "FlakyIpMock"
+        }
+        fn login<'a>(
+            &'a mut self,
+            creds: &'a LoginCredentials,
+        ) -> ProtoBoxFuture<'a, Result<LoginSessionInfo, ProtocolError>> {
+            Box::pin(async move {
+                self.seen_ips.lock().unwrap().push(creds.client_ip);
+                if self.fail_first.swap(false, Ordering::SeqCst) {
+                    return Err(ProtocolError::Timeout);
+                }
+                Ok(LoginSessionInfo {
+                    server_ip: creds.server_ip,
+                    client_ip: creds.client_ip,
+                    server_ipv6: None,
+                    mode_label: "Mock".to_string(),
+                })
+            })
+        }
+        fn keepalive_tick<'a>(&'a mut self) -> ProtoBoxFuture<'a, Result<(), ProtocolError>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn logout<'a>(&'a mut self) -> ProtoBoxFuture<'a, Result<(), ProtocolError>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    #[tokio::test]
+    async fn reconnect_refreshes_adapter_ipv4_before_retry() {
+        let seen_ips = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let net = MockNetChecker::new(Arc::new(AtomicBool::new(true)), "10.6.25.21");
+        let ip_ref = net.current_ip.clone();
+
+        let mgr = ConnectionManager::spawn_with_options(
+            FlakyIpRecordingProvider {
+                fail_first: Arc::new(AtomicBool::new(true)),
+                seen_ips: seen_ips.clone(),
+            },
+            net,
+            NoopSink,
+            None,
+            ProbePolicy {
+                max_attempts: 2,
+                interval: Duration::from_millis(10),
+                initial_keepalive_delay: Duration::from_millis(10),
+            },
+        );
+
+        mgr.send(ManagerCmd::Login {
+            creds: dummy_creds(),
+            auto_reconnect: true,
+            adapter_name: "以太网".to_string(),
+            selected_adapter: Some("以太网".to_string()),
+        })
+        .await
+        .unwrap();
+
+        // First attempt fails with Timeout and schedules 3s backoff
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(mgr.get_snapshot().await.state, ConnectionState::Reconnecting);
+
+        // Simulate DHCP giving the adapter a new IPv4 before the retry fires
+        *ip_ref.lock().unwrap() = "10.6.25.99".to_string();
+
+        // Advance virtual time past the 3s backoff + 1s ui_tick
+        tokio::time::sleep(Duration::from_secs(5)).await;
+
+        let snap = mgr.get_snapshot().await;
+        assert_eq!(snap.state, ConnectionState::Online);
+        assert_eq!(snap.client_ip.as_deref(), Some("10.6.25.99"));
+        assert_eq!(
+            *seen_ips.lock().unwrap(),
+            vec![Ipv4Addr::new(10, 6, 25, 21), Ipv4Addr::new(10, 6, 25, 99)]
+        );
+    }
+
+    #[tokio::test]
+    async fn wireless_login_and_logout_emit_no_wired_protocol_logs() {
+        let port_busy = Arc::new(AtomicBool::new(false));
+        let online = Arc::new(AtomicBool::new(true));
+        let login_calls = Arc::new(AtomicUsize::new(0));
+        let keepalive_calls = Arc::new(AtomicUsize::new(0));
+        let logout_calls = Arc::new(AtomicUsize::new(0));
+
+        let mgr = ConnectionManager::spawn_with_options(
+            MockProvider {
+                port_busy,
+                login_calls: login_calls.clone(),
+                keepalive_calls: keepalive_calls.clone(),
+                logout_calls: logout_calls.clone(),
+            },
+            MockNetChecker::new(online, "10.0.0.10"),
+            NoopSink,
+            None,
+            ProbePolicy {
+                max_attempts: 2,
+                interval: Duration::from_millis(10),
+                initial_keepalive_delay: Duration::from_millis(10),
+            },
+        );
+
+        let mut creds = dummy_creds();
+        creds.auth_mode = AuthMode::Wireless;
+        creds.is_wifi_adapter = true;
+        creds.wifi_ssid = Some(CAMPUS_WIFI_SSID.to_string());
+
+        mgr.send(ManagerCmd::Login {
+            creds,
+            auto_reconnect: true,
+            adapter_name: "WLAN".to_string(),
+            selected_adapter: None,
+        })
+        .await
+        .unwrap();
+
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let snap = mgr.get_snapshot().await;
+        assert_eq!(snap.state, ConnectionState::Online);
+        assert_eq!(login_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(keepalive_calls.load(Ordering::SeqCst), 0);
+        assert!(snap.last_heartbeat_at.is_none());
+
+        mgr.send(ManagerCmd::Logout).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let snap2 = mgr.get_snapshot().await;
+        assert_eq!(snap2.state, ConnectionState::Disconnected);
+        assert_eq!(snap2.status_text, "已停止保活");
+        assert_eq!(logout_calls.load(Ordering::SeqCst), 0);
+
+        let logs = mgr.get_logs().await;
+        assert!(logs.iter().any(|l| l.contains("已停止无线后台保活")));
+        for line in &logs {
+            assert!(
+                !line.contains("0xff") && !line.contains("0x07") && !line.contains("61440"),
+                "unexpected wired protocol token in wireless log: {line}"
+            );
+        }
+    }
+}

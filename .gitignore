@@ -1,0 +1,16 @@
+# Dependencies & build outputs
+node_modules/
+dist/
+target/
+target-*/
+.tmp/
+*.exe
+
+# Logs & captures
+*.log
+*.pcap
+*.pcapng
+
+# OS / Editor
+.DS_Store
+Thumbs.db

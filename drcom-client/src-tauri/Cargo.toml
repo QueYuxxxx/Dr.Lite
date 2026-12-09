@@ -1,0 +1,48 @@
+[package]
+name = "drcom-client"
+version = "1.5.5"
+description = "Dr.Lite - 基于 Dr.COM 优化的轻量客户端"
+authors = ["QueYuuuu"]
+edition = "2021"
+
+[[bin]]
+name = "DrLite"
+path = "src/main.rs"
+
+[lib]
+name = "drcom_client_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["tray-icon", "image-png"] }
+tokio = { version = "1", features = ["full"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+md-5 = "0.10"
+encoding_rs = "0.8"
+base64 = "0.22"
+rand = "0.8"
+chrono = { version = "0.4", features = ["clock"] }
+thiserror = "2"
+tracing = "0.1"
+dirs = "5"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Security_Cryptography",
+    "Win32_System_Memory",
+    "Win32_System_Registry",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_Networking_WinSock",
+] }
+
+[profile.release]
+panic = "abort"
+codegen-units = 1
+lto = true
+opt-level = "s"
+strip = true

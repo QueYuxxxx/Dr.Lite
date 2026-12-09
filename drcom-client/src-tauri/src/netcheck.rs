@@ -1,0 +1,279 @@
+use serde::{Deserialize, Serialize};
+use std::future::Future;
+use std::net::{Ipv4Addr, Ipv6Addr};
+use std::pin::Pin;
+use std::time::{Duration, Instant};
+use windows_sys::Win32::Foundation::ERROR_BUFFER_OVERFLOW;
+use windows_sys::Win32::NetworkManagement::IpHelper::{
+    GetAdaptersAddresses, GAA_FLAG_INCLUDE_PREFIX, IP_ADAPTER_ADDRESSES_LH,
+};
+use windows_sys::Win32::NetworkManagement::Ndis::IfOperStatusUp;
+use windows_sys::Win32::Networking::WinSock::{
+    AF_INET, AF_INET6, AF_UNSPEC, SOCKADDR_IN, SOCKADDR_IN6,
+};
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum ProbeKind {
+    Online,
+    Portal,
+    NoInternet,
+    NoIp,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProbeResult {
+    pub kind: ProbeKind,
+    pub latency_ms: Option<u64>,
+    pub detail: String,
+    pub portal_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NetworkAdapterInfo {
+    pub name: String,
+    pub description: String,
+    pub if_type: u32,
+    pub ipv4: Option<String>,
+    pub ipv6: Option<String>,
+    pub mac: String,
+    pub mac_bytes: [u8; 6],
+    pub is_ethernet: bool,
+    pub is_wifi: bool,
+}
+
+pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+pub trait NetChecker: Send + Sync {
+    fn probe_http(&self) -> BoxFuture<'_, ProbeResult>;
+    fn active_adapters(&self) -> Vec<NetworkAdapterInfo>;
+}
+
+pub struct RealNetChecker {
+    client: reqwest::Client,
+}
+
+impl Default for RealNetChecker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl RealNetChecker {
+    pub fn new() -> Self {
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+        Self { client }
+    }
+}
+
+impl NetChecker for RealNetChecker {
+    fn active_adapters(&self) -> Vec<NetworkAdapterInfo> {
+        list_active_adapters()
+    }
+
+    fn probe_http(&self) -> BoxFuture<'_, ProbeResult> {
+        Box::pin(async move {
+            let adapters = list_active_adapters();
+            if !adapters.iter().any(|a| a.ipv4.is_some()) {
+                return ProbeResult {
+                    kind: ProbeKind::NoIp,
+                    latency_ms: None,
+                    detail: "未检测到有效 IPv4 地址".to_string(),
+                    portal_url: None,
+                };
+            }
+
+            let t0 = Instant::now();
+            let resp = self
+                .client
+                .get("http://www.msftconnecttest.com/connecttest.txt")
+                .send()
+                .await;
+
+            match resp {
+                Ok(r) => {
+                    let ms = t0.elapsed().as_millis() as u64;
+                    let status = r.status();
+                    if status.is_redirection() {
+                        let portal_url = r
+                            .headers()
+                            .get(reqwest::header::LOCATION)
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_string);
+                        return ProbeResult {
+                            kind: ProbeKind::Portal,
+                            latency_ms: Some(ms),
+                            detail: format!("HTTP {} 重定向（门户拦截）", status.as_u16()),
+                            portal_url,
+                        };
+                    }
+                    let body = r.text().await.unwrap_or_default();
+                    if status.is_success() && body.contains("Microsoft") {
+                        ProbeResult {
+                            kind: ProbeKind::Online,
+                            latency_ms: Some(ms),
+                            detail: "外网 HTTP 探测通过".to_string(),
+                            portal_url: None,
+                        }
+                    } else if body.to_lowercase().contains("<html") || body.contains("Dr.COM") {
+                        ProbeResult {
+                            kind: ProbeKind::Portal,
+                            latency_ms: Some(ms),
+                            detail: "被校园网认证门户拦截".to_string(),
+                            portal_url: extract_meta_refresh(&body),
+                        }
+                    } else {
+                        ProbeResult {
+                            kind: ProbeKind::NoInternet,
+                            latency_ms: Some(ms),
+                            detail: format!("非预期响应 HTTP {}", status.as_u16()),
+                            portal_url: None,
+                        }
+                    }
+                }
+                Err(e) => ProbeResult {
+                    kind: ProbeKind::NoInternet,
+                    latency_ms: None,
+                    detail: format!("探测失败: {e}"),
+                    portal_url: None,
+                },
+            }
+        })
+    }
+}
+
+/// Enumerate active non-loopback network adapters using Windows IP Helper API.
+pub fn list_active_adapters() -> Vec<NetworkAdapterInfo> {
+    let mut size: u32 = 16384;
+    let mut buf = vec![0u8; size as usize];
+
+    let flags = GAA_FLAG_INCLUDE_PREFIX;
+    let mut ret = unsafe {
+        GetAdaptersAddresses(
+            AF_UNSPEC as u32,
+            flags,
+            std::ptr::null(),
+            buf.as_mut_ptr() as *mut IP_ADAPTER_ADDRESSES_LH,
+            &mut size,
+        )
+    };
+    if ret == ERROR_BUFFER_OVERFLOW {
+        buf.resize(size as usize, 0);
+        ret = unsafe {
+            GetAdaptersAddresses(
+                AF_UNSPEC as u32,
+                flags,
+                std::ptr::null(),
+                buf.as_mut_ptr() as *mut IP_ADAPTER_ADDRESSES_LH,
+                &mut size,
+            )
+        };
+    }
+    if ret != 0 {
+        return Vec::new();
+    }
+
+    let mut out = Vec::new();
+    let mut ptr = buf.as_ptr() as *const IP_ADAPTER_ADDRESSES_LH;
+    while !ptr.is_null() {
+        let a = unsafe { &*ptr };
+        // IfType 24 = loopback; only keep up interfaces with 6-byte MAC
+        if a.IfType != 24 && a.OperStatus == IfOperStatusUp && a.PhysicalAddressLength == 6 {
+            let mut mac_bytes = [0u8; 6];
+            mac_bytes.copy_from_slice(&a.PhysicalAddress[..6]);
+            let mac = mac_bytes
+                .iter()
+                .map(|b| format!("{b:02X}"))
+                .collect::<Vec<_>>()
+                .join(":");
+
+            let name = pwstr_to_string(a.FriendlyName);
+            let description = pwstr_to_string(a.Description);
+
+            let mut ipv4: Option<String> = None;
+            let mut ipv6: Option<String> = None;
+            let mut uptr = a.FirstUnicastAddress;
+            while !uptr.is_null() {
+                let ua = unsafe { &*uptr };
+                if !ua.Address.lpSockaddr.is_null() {
+                    let family = unsafe { (*ua.Address.lpSockaddr).sa_family };
+                    if family == AF_INET {
+                        let sin = unsafe { &*(ua.Address.lpSockaddr as *const SOCKADDR_IN) };
+                        let octets = unsafe { sin.sin_addr.S_un.S_addr.to_ne_bytes() };
+                        let ip = Ipv4Addr::from(octets);
+                        if !ip.is_link_local() && !ip.is_loopback() && ipv4.is_none() {
+                            ipv4 = Some(ip.to_string());
+                        }
+                    } else if family == AF_INET6 {
+                        let sin6 = unsafe { &*(ua.Address.lpSockaddr as *const SOCKADDR_IN6) };
+                        let octets = unsafe { sin6.sin6_addr.u.Byte };
+                        let ip6 = Ipv6Addr::from(octets);
+                        // Prefer global unicast (2000::/3) over link-local
+                        if !ip6.is_loopback() && !ip6.is_unicast_link_local() && ipv6.is_none() {
+                            ipv6 = Some(ip6.to_string());
+                        }
+                    }
+                }
+                uptr = ua.Next;
+            }
+
+            if ipv4.is_some() || ipv6.is_some() {
+                let is_ethernet = a.IfType == 6; // IF_TYPE_ETHERNET_CSMACD
+                let is_wifi = a.IfType == 71; // IF_TYPE_IEEE80211
+                out.push(NetworkAdapterInfo {
+                    name,
+                    description,
+                    if_type: a.IfType,
+                    ipv4,
+                    ipv6,
+                    mac,
+                    mac_bytes,
+                    is_ethernet,
+                    is_wifi,
+                });
+            }
+        }
+        ptr = a.Next;
+    }
+
+    // Sort ethernet first, then Wi-Fi, then others
+    out.sort_by_key(|a| (!a.is_ethernet, !a.is_wifi, a.name.clone()));
+    out
+}
+
+fn extract_meta_refresh(html: &str) -> Option<String> {
+    let low = html.to_lowercase();
+    let idx = low.find("http://").or_else(|| low.find("https://"))?;
+    let rest = &html[idx..];
+    let end = rest
+        .find(|c: char| matches!(c, '"' | '\'' | '<' | '>' | ' ' | '\r' | '\n'))
+        .unwrap_or(rest.len());
+    let url = &rest[..end];
+    if url.len() > 10 {
+        Some(url.to_string())
+    } else {
+        None
+    }
+}
+
+pub fn local_hostname() -> String {
+    std::env::var("COMPUTERNAME").unwrap_or_else(|_| "DESKTOP-XSYU".to_string())
+}
+
+fn pwstr_to_string(ptr: *const u16) -> String {
+    if ptr.is_null() {
+        return String::new();
+    }
+    let mut len = 0usize;
+    unsafe {
+        while *ptr.add(len) != 0 {
+            len += 1;
+        }
+        String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len))
+    }
+}

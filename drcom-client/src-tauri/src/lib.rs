@@ -1,0 +1,326 @@
+pub mod autostart;
+pub mod diag;
+pub mod manager;
+pub mod netcheck;
+pub mod protocol;
+pub mod storage;
+pub mod tray;
+pub mod wifi;
+
+use crate::manager::{
+    build_credentials, pick_adapter_for_mode, ClientSnapshot, ConnectionManager, ConnectionState,
+    EventSink, ManagerCmd, ProbePolicy, CAMPUS_WIFI_SSID,
+};
+use crate::netcheck::{list_active_adapters, NetworkAdapterInfo, RealNetChecker};
+use crate::protocol::dual::DualModeProvider;
+use crate::protocol::AuthMode;
+use crate::storage::{
+    decrypt_secret, default_config_path, default_log_path, encrypt_secret, load_config,
+    save_config, AppConfig,
+};
+use serde::{Deserialize, Serialize};
+use std::net::Ipv4Addr;
+use std::path::PathBuf;
+use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
+
+struct AppState {
+    manager: ConnectionManager,
+    config_path: PathBuf,
+}
+
+struct TauriSink {
+    app: AppHandle,
+    last_state: std::sync::Mutex<Option<ConnectionState>>,
+}
+
+impl EventSink for TauriSink {
+    fn on_snapshot(&self, snapshot: &ClientSnapshot) {
+        let _ = self.app.emit("state-changed", snapshot);
+        let mut guard = self.last_state.lock().unwrap();
+        if guard.as_ref() != Some(&snapshot.state) {
+            *guard = Some(snapshot.state.clone());
+            tray::update_tray_state(&self.app, &snapshot.state, &snapshot.status_text);
+        }
+    }
+
+    fn on_log(&self, line: &str) {
+        let _ = self.app.emit("log-entry", line);
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UiConfig {
+    pub username: String,
+    pub password: String,
+    pub server_ip: String,
+    pub auto_login: bool,
+    pub auto_reconnect: bool,
+    pub ipv6_enabled: bool,
+    pub auth_mode: AuthMode,
+    pub selected_adapter: Option<String>,
+}
+
+#[tauri::command]
+async fn get_state(state: State<'_, AppState>) -> Result<ClientSnapshot, String> {
+    Ok(state.manager.get_snapshot().await)
+}
+
+#[tauri::command]
+async fn get_logs(state: State<'_, AppState>) -> Result<Vec<String>, String> {
+    Ok(state.manager.get_logs().await)
+}
+
+#[tauri::command]
+async fn get_config(state: State<'_, AppState>) -> Result<UiConfig, String> {
+    let cfg = load_config(&state.config_path);
+    let password = if cfg.encrypted_password.is_empty() {
+        String::new()
+    } else {
+        decrypt_secret(&cfg.encrypted_password).unwrap_or_default()
+    };
+    Ok(UiConfig {
+        username: cfg.username,
+        password,
+        server_ip: cfg.server_ip,
+        auto_login: cfg.auto_login,
+        auto_reconnect: cfg.auto_reconnect,
+        ipv6_enabled: cfg.ipv6_enabled,
+        auth_mode: cfg.auth_mode,
+        selected_adapter: cfg.selected_adapter,
+    })
+}
+
+#[tauri::command]
+async fn save_ui_config(state: State<'_, AppState>, cfg: UiConfig) -> Result<(), String> {
+    let encrypted_password = if cfg.password.is_empty() {
+        String::new()
+    } else {
+        encrypt_secret(&cfg.password)?
+    };
+    let disk = AppConfig {
+        username: cfg.username,
+        encrypted_password,
+        server_ip: cfg.server_ip,
+        auto_login: cfg.auto_login,
+        auto_reconnect: cfg.auto_reconnect,
+        ipv6_enabled: cfg.ipv6_enabled,
+        auth_mode: cfg.auth_mode,
+        selected_adapter: cfg.selected_adapter,
+    };
+    save_config(&state.config_path, &disk)
+}
+
+#[tauri::command]
+async fn list_adapters() -> Result<Vec<NetworkAdapterInfo>, String> {
+    Ok(list_active_adapters())
+}
+
+async fn resolve_adapter_for_login(
+    selected_adapter: Option<&str>,
+    auth_mode: AuthMode,
+    max_wait_secs: u64,
+) -> Result<NetworkAdapterInfo, String> {
+    let adapters = list_active_adapters();
+    if let Some(a) = pick_adapter_for_mode(&adapters, selected_adapter, auth_mode) {
+        return Ok(a.clone());
+    }
+
+    match auth_mode {
+        AuthMode::Wired => {
+            Err("当前未检测到有效有线网络连接，请检查网线是否插好".to_string())
+        }
+        AuthMode::Wireless => {
+            wifi::connect_wifi(CAMPUS_WIFI_SSID)?;
+            for _ in 0..max_wait_secs {
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                let adapters = list_active_adapters();
+                if let Some(a) = pick_adapter_for_mode(&adapters, selected_adapter, auth_mode) {
+                    return Ok(a.clone());
+                }
+            }
+            Err(
+                "已尝试自动连接 XSYU_WLAN，但尚未获取到有效 IPv4，请确认在校园 Wi-Fi 信号范围内且已在系统中连接过一次 XSYU_WLAN"
+                    .to_string(),
+            )
+        }
+    }
+}
+
+#[tauri::command]
+async fn login(state: State<'_, AppState>, cfg: UiConfig) -> Result<(), String> {
+    save_ui_config(state.clone(), cfg.clone()).await?;
+
+    let server_ip: Ipv4Addr = cfg
+        .server_ip
+        .trim()
+        .parse()
+        .map_err(|_| format!("无效的认证服务器 IP: {}", cfg.server_ip))?;
+
+    let adapter = resolve_adapter_for_login(cfg.selected_adapter.as_deref(), cfg.auth_mode, 12).await?;
+
+    let creds = build_credentials(
+        cfg.username,
+        cfg.password,
+        server_ip,
+        &adapter,
+        cfg.ipv6_enabled,
+        cfg.auth_mode,
+    )?;
+    state
+        .manager
+        .send(ManagerCmd::Login {
+            creds,
+            auto_reconnect: cfg.auto_reconnect,
+            adapter_name: adapter.name.clone(),
+            selected_adapter: cfg.selected_adapter,
+        })
+        .await
+}
+
+#[tauri::command]
+async fn logout(state: State<'_, AppState>) -> Result<(), String> {
+    state.manager.send(ManagerCmd::Logout).await
+}
+
+#[tauri::command]
+async fn probe_now(state: State<'_, AppState>) -> Result<(), String> {
+    state.manager.send(ManagerCmd::ProbeNow).await
+}
+
+#[tauri::command]
+fn get_autostart() -> bool {
+    autostart::is_autostart_enabled()
+}
+
+#[tauri::command]
+fn set_autostart(enable: bool) -> Result<(), String> {
+    autostart::set_autostart_enabled(enable)
+}
+
+#[tauri::command]
+async fn export_diagnostics(state: State<'_, AppState>) -> Result<String, String> {
+    let snap = state.manager.get_snapshot().await;
+    let logs = state.manager.get_logs().await;
+    let path = diag::export_diagnostic_report(
+        env!("CARGO_PKG_VERSION"),
+        &snap.status_text,
+        &snap.server_ip,
+        snap.last_probe.as_ref(),
+        &logs,
+    )?;
+    Ok(path.display().to_string())
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    let start_minimized = std::env::args().any(|a| a == "--minimized");
+
+    tauri::Builder::default()
+        .setup(move |app| {
+            tray::setup_tray(app.handle())?;
+
+            let manager = tauri::async_runtime::block_on(async {
+                ConnectionManager::spawn_with_options(
+                    DualModeProvider::new(),
+                    RealNetChecker::new(),
+                    TauriSink {
+                        app: app.handle().clone(),
+                        last_state: std::sync::Mutex::new(None),
+                    },
+                    Some(default_log_path()),
+                    ProbePolicy::default(),
+                )
+            });
+
+            let config_path = default_config_path();
+            app.manage(AppState {
+                manager,
+                config_path: config_path.clone(),
+            });
+
+            if start_minimized {
+                if let Some(win) = app.get_webview_window("main") {
+                    let _ = win.hide();
+                }
+            }
+
+            // Auto-login on startup if configured
+            let cfg = load_config(&config_path);
+            if cfg.auto_login && !cfg.username.is_empty() && !cfg.encrypted_password.is_empty() {
+                if let Ok(password) = decrypt_secret(&cfg.encrypted_password) {
+                    if let Ok(server_ip) = cfg.server_ip.parse::<Ipv4Addr>() {
+                        let app_handle = app.handle().clone();
+                        let username = cfg.username;
+                        let selected_adapter = cfg.selected_adapter;
+                        let auth_mode = cfg.auth_mode;
+                        let ipv6_enabled = cfg.ipv6_enabled;
+                        let auto_reconnect = cfg.auto_reconnect;
+                        tauri::async_runtime::spawn(async move {
+                            let mut adapter = resolve_adapter_for_login(
+                                selected_adapter.as_deref(),
+                                auth_mode,
+                                10,
+                            )
+                            .await
+                            .ok();
+                            if adapter.is_none() && auth_mode == AuthMode::Wireless && auto_reconnect
+                            {
+                                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                                adapter = resolve_adapter_for_login(
+                                    selected_adapter.as_deref(),
+                                    auth_mode,
+                                    10,
+                                )
+                                .await
+                                .ok();
+                            }
+                            if let Some(adapter) = adapter {
+                                if let Ok(creds) = build_credentials(
+                                    username,
+                                    password,
+                                    server_ip,
+                                    &adapter,
+                                    ipv6_enabled,
+                                    auth_mode,
+                                ) {
+                                    let st = app_handle.state::<AppState>();
+                                    let _ = st
+                                        .manager
+                                        .send(ManagerCmd::Login {
+                                            creds,
+                                            auto_reconnect,
+                                            adapter_name: adapter.name.clone(),
+                                            selected_adapter,
+                                        })
+                                        .await;
+                                }
+                            }
+                        });
+                    }
+                }
+            }
+
+            Ok(())
+        })
+        .on_window_event(|window, event| {
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                api.prevent_close();
+                let _ = window.hide();
+            }
+        })
+        .invoke_handler(tauri::generate_handler![
+            get_state,
+            get_logs,
+            get_config,
+            save_ui_config,
+            list_adapters,
+            login,
+            logout,
+            probe_now,
+            get_autostart,
+            set_autostart,
+            export_diagnostics,
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running tauri application");
+}
