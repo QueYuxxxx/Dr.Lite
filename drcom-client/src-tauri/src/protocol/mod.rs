@@ -16,6 +16,8 @@ pub enum ProtocolError {
     Io(#[from] std::io::Error),
     #[error("认证超时（服务器无响应）")]
     Timeout,
+    #[error("{0}超时（服务器无响应）")]
+    TimeoutStage(&'static str),
     #[error("服务器拒绝认证 (0x{code:02x}): {message}")]
     Rejected { code: u8, message: String },
     #[error("无效的协议报文: {0}")]
@@ -54,6 +56,8 @@ pub struct LoginCredentials {
     pub is_wifi_adapter: bool,
     pub portal_url: Option<String>,
     pub wifi_ssid: Option<String>,
+    #[serde(default)]
+    pub if_index: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

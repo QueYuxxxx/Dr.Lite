@@ -5,11 +5,30 @@ use super::packet::{
 };
 use rand::Rng;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
+use std::os::windows::io::AsRawSocket;
 use std::time::{Duration, Instant};
 use tokio::net::UdpSocket;
 use tokio::time::timeout;
+use windows_sys::Win32::Networking::WinSock::{setsockopt, IPPROTO_IP, IP_UNICAST_IF, SOCKET};
 
 const RECV_TIMEOUT: Duration = Duration::from_secs(4);
+
+fn bind_socket_to_interface(sock: &UdpSocket, if_index: u32) {
+    if if_index == 0 {
+        return;
+    }
+    // Windows IP_UNICAST_IF expects interface index in network byte order (big-endian).
+    let if_idx_be = if_index.to_be();
+    unsafe {
+        setsockopt(
+            sock.as_raw_socket() as SOCKET,
+            IPPROTO_IP as i32,
+            IP_UNICAST_IF as i32,
+            (&if_idx_be as *const u32) as *const u8,
+            std::mem::size_of::<u32>() as i32,
+        );
+    }
+}
 
 pub struct Drcom0xSession {
     socket: Option<UdpSocket>,
@@ -61,6 +80,7 @@ impl Drcom0xSession {
         &self,
         payload: &[u8],
         expected_opcodes: &[u8],
+        stage: &'static str,
     ) -> Result<Vec<u8>, ProtocolError> {
         let sock = self.socket.as_ref().ok_or(ProtocolError::NotLoggedIn)?;
         let addr = self.server_addr.ok_or(ProtocolError::NotLoggedIn)?;
@@ -72,11 +92,11 @@ impl Drcom0xSession {
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
-                return Err(ProtocolError::Timeout);
+                return Err(ProtocolError::TimeoutStage(stage));
             }
             let (n, _) = timeout(remaining, sock.recv_from(&mut buf))
                 .await
-                .map_err(|_| ProtocolError::Timeout)??;
+                .map_err(|_| ProtocolError::TimeoutStage(stage))??;
             if n > 0 && expected_opcodes.contains(&buf[0]) {
                 buf.truncate(n);
                 return Ok(buf);
@@ -129,7 +149,12 @@ impl AuthProvider for Drcom0xSession {
         Box::pin(async move {
             self.reset_socket();
 
-            let bind_addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, DRCOM_PORT));
+            let bind_ip = if creds.client_ip.is_unspecified() {
+                Ipv4Addr::UNSPECIFIED
+            } else {
+                creds.client_ip
+            };
+            let bind_addr = SocketAddr::V4(SocketAddrV4::new(bind_ip, DRCOM_PORT));
             let sock = match UdpSocket::bind(bind_addr).await {
                 Ok(s) => s,
                 Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
@@ -137,6 +162,7 @@ impl AuthProvider for Drcom0xSession {
                 }
                 Err(e) => return Err(ProtocolError::Io(e)),
             };
+            bind_socket_to_interface(&sock, creds.if_index);
 
             let server_addr = SocketAddr::V4(SocketAddrV4::new(creds.server_ip, DRCOM_PORT));
             self.socket = Some(sock);
@@ -145,7 +171,10 @@ impl AuthProvider for Drcom0xSession {
             // 1. Challenge (0x01 -> 0x02)
             self.seq = self.seq.wrapping_add(1);
             let chal_req = build_challenge(self.seq, 0x05, 0x31);
-            let chal_raw = match self.send_recv_expect(&chal_req, &[0x02]).await {
+            let chal_raw = match self
+                .send_recv_expect(&chal_req, &[0x02], "挑战握手 (0x01)")
+                .await
+            {
                 Ok(r) => r,
                 Err(e) => {
                     self.reset_socket();
@@ -190,7 +219,10 @@ impl AuthProvider for Drcom0xSession {
                 client_ipv6,
             };
             let login_pkt = build_login_330(&params);
-            let login_raw = match self.send_recv_expect(&login_pkt, &[0x04, 0x05]).await {
+            let login_raw = match self
+                .send_recv_expect(&login_pkt, &[0x04, 0x05], "登录认证 (03 01)")
+                .await
+            {
                 Ok(r) => r,
                 Err(e) => {
                     self.reset_socket();
@@ -229,7 +261,9 @@ impl AuthProvider for Drcom0xSession {
             // Send 0xff alive_pkt1 and filter for 0x07 reply
             let time_seq = (self.seq.wrapping_add(self.tick_count as u16)) & 0xffff;
             let pkt1 = build_alive_pkt1(self.md5a, self.auth_info, time_seq);
-            let r1 = self.send_recv_expect(&pkt1, &[0x07]).await?;
+            let r1 = self
+                .send_recv_expect(&pkt1, &[0x07], "心跳保活 (0xff)")
+                .await?;
             if r1.len() >= 12 && r1[8..12] != [0, 0, 0, 0] {
                 self.tail.copy_from_slice(&r1[8..12]);
             }
@@ -244,7 +278,9 @@ impl AuthProvider for Drcom0xSession {
                     self.tail,
                     creds.client_ip,
                 );
-                let reply = self.send_recv_expect(&pkt2, &[0x07]).await?;
+                let reply = self
+                    .send_recv_expect(&pkt2, &[0x07], "心跳保活 (0x07)")
+                    .await?;
                 if reply.len() >= 20 {
                     self.tail.copy_from_slice(&reply[16..20]);
                 }
@@ -264,7 +300,10 @@ impl AuthProvider for Drcom0xSession {
 
             self.seq = self.seq.wrapping_add(1);
             let chal_req = build_challenge(self.seq, 0x04, 0x31);
-            let chal_raw = match self.send_recv_expect(&chal_req, &[0x02]).await {
+            let chal_raw = match self
+                .send_recv_expect(&chal_req, &[0x02], "注销请求 (06 01)")
+                .await
+            {
                 Ok(r) => r,
                 Err(e) => {
                     self.reset_socket();
@@ -286,7 +325,10 @@ impl AuthProvider for Drcom0xSession {
                 creds.mac,
                 self.auth_info,
             );
-            let reply = match self.send_recv_expect(&logout_pkt, &[0x04, 0x05]).await {
+            let reply = match self
+                .send_recv_expect(&logout_pkt, &[0x04, 0x05], "注销请求 (06 01)")
+                .await
+            {
                 Ok(r) => r,
                 Err(e) => {
                     self.reset_socket();

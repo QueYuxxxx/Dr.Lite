@@ -78,6 +78,7 @@ pub enum ManagerCmd {
     },
     Logout,
     ProbeNow,
+    Log(String),
 }
 
 #[derive(Debug, Clone)]
@@ -85,6 +86,7 @@ pub struct ProbePolicy {
     pub max_attempts: usize,
     pub interval: Duration,
     pub initial_keepalive_delay: Duration,
+    pub keepalive_interval: Duration,
 }
 
 impl Default for ProbePolicy {
@@ -93,6 +95,7 @@ impl Default for ProbePolicy {
             max_attempts: 15,
             interval: Duration::from_secs(2),
             initial_keepalive_delay: Duration::from_millis(200),
+            keepalive_interval: Duration::from_secs(20),
         }
     }
 }
@@ -143,6 +146,7 @@ impl ConnectionManager {
             auto_reconnect: true,
             online_since: None,
             consecutive_probe_failures: 0,
+            consecutive_keepalive_failures: 0,
             reconnect_attempt: 0,
             next_reconnect_at: None,
         };
@@ -186,13 +190,14 @@ struct ManagerActor<P, N, S> {
     auto_reconnect: bool,
     online_since: Option<Instant>,
     consecutive_probe_failures: u32,
+    consecutive_keepalive_failures: u32,
     reconnect_attempt: u32,
     next_reconnect_at: Option<Instant>,
 }
 
 impl<P: AuthProvider, N: NetChecker, S: EventSink> ManagerActor<P, N, S> {
     async fn run(mut self, mut cmd_rx: mpsc::Receiver<ManagerCmd>) {
-        let mut keepalive_interval = tokio::time::interval(Duration::from_secs(20));
+        let mut keepalive_interval = tokio::time::interval(self.probe_policy.keepalive_interval);
         let mut probe_interval = tokio::time::interval(Duration::from_secs(30));
         let mut ui_interval = tokio::time::interval(Duration::from_secs(1));
 
@@ -226,6 +231,7 @@ impl<P: AuthProvider, N: NetChecker, S: EventSink> ManagerActor<P, N, S> {
                 self.selected_adapter = selected_adapter;
                 self.last_auth_mode = Some(creds.auth_mode);
                 self.active_creds = Some(creds.clone());
+                self.consecutive_keepalive_failures = 0;
                 self.reconnect_attempt = 0;
                 self.next_reconnect_at = None;
                 let is_wireless = creds.auth_mode == AuthMode::Wireless;
@@ -254,6 +260,7 @@ impl<P: AuthProvider, N: NetChecker, S: EventSink> ManagerActor<P, N, S> {
                 self.active_creds = None;
                 self.online_since = None;
                 self.consecutive_probe_failures = 0;
+                self.consecutive_keepalive_failures = 0;
                 self.next_reconnect_at = None;
                 let is_wireless = self.last_auth_mode == Some(AuthMode::Wireless);
                 if is_wireless {
@@ -266,12 +273,20 @@ impl<P: AuthProvider, N: NetChecker, S: EventSink> ManagerActor<P, N, S> {
                     })
                     .await;
                 } else {
+                    let was_active = matches!(
+                        self.snapshot.read().await.state,
+                        ConnectionState::Online | ConnectionState::Probing
+                    );
                     let res = self.provider.lock().await.logout().await;
-                    match res {
-                        Ok(()) => self.log("AC 已确认注销 (0x04)，已释放 UDP/61440").await,
-                        Err(e) => {
-                            self.log(&format!("注销未获 AC 确认 ({e})，已释放本地 UDP/61440"))
-                                .await;
+                    if !was_active {
+                        self.log("已停止自动重连并释放本地会话").await;
+                    } else {
+                        match res {
+                            Ok(()) => self.log("AC 已确认注销 (0x04)，已释放 UDP/61440").await,
+                            Err(e) => {
+                                self.log(&format!("注销未获 AC 确认 ({e})，已释放本地 UDP/61440"))
+                                    .await;
+                            }
                         }
                     }
                     self.update_snapshot(|s| {
@@ -291,6 +306,9 @@ impl<P: AuthProvider, N: NetChecker, S: EventSink> ManagerActor<P, N, S> {
                     s.last_probe = Some(probe);
                 })
                 .await;
+            }
+            ManagerCmd::Log(msg) => {
+                self.log(&msg).await;
             }
         }
     }
@@ -392,6 +410,7 @@ impl<P: AuthProvider, N: NetChecker, S: EventSink> ManagerActor<P, N, S> {
                 if online {
                     self.online_since = Some(Instant::now());
                     self.consecutive_probe_failures = 0;
+                    self.consecutive_keepalive_failures = 0;
                     self.reconnect_attempt = 0;
                     self.log("外网 HTTP 探测成功（真实在线）").await;
                     self.update_snapshot(|s| {
@@ -463,15 +482,22 @@ impl<P: AuthProvider, N: NetChecker, S: EventSink> ManagerActor<P, N, S> {
         let res = self.provider.lock().await.keepalive_tick().await;
         match res {
             Ok(()) => {
+                self.consecutive_keepalive_failures = 0;
                 self.update_snapshot(|s| {
                     s.last_heartbeat_at = Some(Local::now().format("%H:%M:%S").to_string());
                 })
                 .await;
             }
             Err(e) => {
-                self.log(&format!("心跳异常: {e}")).await;
-                if self.auto_reconnect {
-                    self.schedule_reconnect("心跳失败").await;
+                self.consecutive_keepalive_failures += 1;
+                self.log(&format!(
+                    "心跳异常 ({}/3): {e}",
+                    self.consecutive_keepalive_failures
+                ))
+                .await;
+                if self.consecutive_keepalive_failures >= 3 && self.auto_reconnect {
+                    self.consecutive_keepalive_failures = 0;
+                    self.schedule_reconnect("心跳连续失败").await;
                 }
             }
         }
@@ -549,6 +575,7 @@ impl<P: AuthProvider, N: NetChecker, S: EventSink> ManagerActor<P, N, S> {
                                 .and_then(|s| s.parse::<Ipv6Addr>().ok());
                             if new_ip != creds.client_ip
                                 || adapter.mac_bytes != creds.mac
+                                || adapter.if_index != creds.if_index
                                 || (creds.ipv6_enabled && new_ip6 != creds.client_ipv6)
                             {
                                 self.log(&format!(
@@ -559,6 +586,7 @@ impl<P: AuthProvider, N: NetChecker, S: EventSink> ManagerActor<P, N, S> {
                                 creds.client_ip = new_ip;
                                 creds.mac = adapter.mac_bytes;
                                 creds.client_ipv6 = new_ip6;
+                                creds.if_index = adapter.if_index;
                                 self.active_creds = Some(creds.clone());
                                 let new_mac_str = adapter.mac.clone();
                                 let new_adapter_name = adapter.name.clone();
@@ -692,6 +720,7 @@ pub fn build_credentials(
         is_wifi_adapter: adapter.is_wifi,
         portal_url: None,
         wifi_ssid,
+        if_index: adapter.if_index,
     })
 }
 
@@ -765,6 +794,7 @@ mod tests {
                 name: "以太网".to_string(),
                 description: "Mock Ethernet".to_string(),
                 if_type: 6,
+                if_index: 0,
                 ipv4: Some(ip),
                 ipv6: None,
                 mac: "00:01:02:03:04:05".to_string(),
@@ -811,6 +841,7 @@ mod tests {
             is_wifi_adapter: false,
             portal_url: None,
             wifi_ssid: None,
+            if_index: 0,
         }
     }
 
@@ -836,6 +867,7 @@ mod tests {
                 max_attempts: 2,
                 interval: Duration::from_millis(10),
                 initial_keepalive_delay: Duration::from_millis(10),
+                ..ProbePolicy::default()
             },
         );
 
@@ -941,6 +973,7 @@ mod tests {
                 max_attempts: 2,
                 interval: Duration::from_millis(10),
                 initial_keepalive_delay: Duration::from_millis(10),
+                ..ProbePolicy::default()
             },
         );
 
@@ -994,6 +1027,7 @@ mod tests {
                 max_attempts: 2,
                 interval: Duration::from_millis(10),
                 initial_keepalive_delay: Duration::from_millis(10),
+                ..ProbePolicy::default()
             },
         );
 
@@ -1033,5 +1067,134 @@ mod tests {
                 "unexpected wired protocol token in wireless log: {line}"
             );
         }
+    }
+
+    struct FlakyKeepaliveProvider {
+        fail_queue: Arc<std::sync::Mutex<VecDeque<bool>>>,
+    }
+
+    impl AuthProvider for FlakyKeepaliveProvider {
+        fn name(&self) -> &'static str {
+            "FlakyKeepaliveMock"
+        }
+        fn login<'a>(
+            &'a mut self,
+            creds: &'a LoginCredentials,
+        ) -> ProtoBoxFuture<'a, Result<LoginSessionInfo, ProtocolError>> {
+            Box::pin(async move {
+                Ok(LoginSessionInfo {
+                    server_ip: creds.server_ip,
+                    client_ip: creds.client_ip,
+                    server_ipv6: None,
+                    mode_label: "Mock".to_string(),
+                })
+            })
+        }
+        fn keepalive_tick<'a>(&'a mut self) -> ProtoBoxFuture<'a, Result<(), ProtocolError>> {
+            Box::pin(async move {
+                let should_fail = self.fail_queue.lock().unwrap().pop_front().unwrap_or(false);
+                if should_fail {
+                    Err(ProtocolError::TimeoutStage("心跳保活 (0xff)"))
+                } else {
+                    Ok(())
+                }
+            })
+        }
+        fn logout<'a>(&'a mut self) -> ProtoBoxFuture<'a, Result<(), ProtocolError>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    #[tokio::test]
+    async fn wired_keepalive_tolerates_transient_failures_before_reconnecting() {
+        // Sequence of keepalive results:
+        // initial keepalive: ok (false)
+        // tick 1: fail (true) -> 1/3, stay Online
+        // tick 2: fail (true) -> 2/3, stay Online
+        // tick 3: ok (false)  -> reset counter to 0
+        // tick 4: fail (true) -> 1/3, stay Online
+        // tick 5: fail (true) -> 2/3, stay Online
+        // tick 6: fail (true) -> 3/3 -> Reconnecting
+        let fail_queue = Arc::new(std::sync::Mutex::new(VecDeque::from([
+            false, true, true, false, true, true, true,
+        ])));
+
+        let mgr = ConnectionManager::spawn_with_options(
+            FlakyKeepaliveProvider {
+                fail_queue: fail_queue.clone(),
+            },
+            MockNetChecker::new(Arc::new(AtomicBool::new(true)), "10.6.25.21"),
+            NoopSink,
+            None,
+            ProbePolicy {
+                max_attempts: 1,
+                interval: Duration::from_millis(5),
+                initial_keepalive_delay: Duration::from_millis(5),
+                keepalive_interval: Duration::from_millis(40),
+            },
+        );
+
+        mgr.send(ManagerCmd::Login {
+            creds: dummy_creds(),
+            auto_reconnect: true,
+            adapter_name: "以太网".to_string(),
+            selected_adapter: None,
+        })
+        .await
+        .unwrap();
+
+        // Wait until first two failures and reset have happened (~180ms), still Online
+        tokio::time::sleep(Duration::from_millis(190)).await;
+        let snap_mid = mgr.get_snapshot().await;
+        assert_eq!(snap_mid.state, ConnectionState::Online);
+
+        // Wait until the next 3 consecutive failures fire (~180ms more)
+        tokio::time::sleep(Duration::from_millis(180)).await;
+        let snap_end = mgr.get_snapshot().await;
+        assert_eq!(snap_end.state, ConnectionState::Reconnecting);
+        let logs = mgr.get_logs().await;
+        assert!(logs.iter().any(|l| l.contains("心跳异常 (1/3)")));
+        assert!(logs.iter().any(|l| l.contains("心跳异常 (2/3)")));
+        assert!(logs.iter().any(|l| l.contains("心跳异常 (3/3)")));
+    }
+
+    #[tokio::test]
+    async fn wired_logout_while_reconnecting_logs_stop_not_ac_confirmed() {
+        let mgr = ConnectionManager::spawn_with_options(
+            FlakyIpRecordingProvider {
+                fail_first: Arc::new(AtomicBool::new(true)),
+                seen_ips: Arc::new(std::sync::Mutex::new(Vec::new())),
+            },
+            MockNetChecker::new(Arc::new(AtomicBool::new(true)), "10.6.25.21"),
+            NoopSink,
+            None,
+            ProbePolicy {
+                max_attempts: 1,
+                interval: Duration::from_millis(5),
+                initial_keepalive_delay: Duration::from_millis(5),
+                ..ProbePolicy::default()
+            },
+        );
+
+        mgr.send(ManagerCmd::Login {
+            creds: dummy_creds(),
+            auto_reconnect: true,
+            adapter_name: "以太网".to_string(),
+            selected_adapter: None,
+        })
+        .await
+        .unwrap();
+
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(mgr.get_snapshot().await.state, ConnectionState::Reconnecting);
+
+        mgr.send(ManagerCmd::Logout).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let snap = mgr.get_snapshot().await;
+        assert_eq!(snap.state, ConnectionState::Disconnected);
+        let logs = mgr.get_logs().await;
+        assert!(logs.iter().any(|l| l.contains("已停止自动重连并释放本地会话")));
+        assert!(!logs.iter().any(|l| l.contains("AC 已确认注销")));
     }
 }

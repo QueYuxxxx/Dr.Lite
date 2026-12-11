@@ -1,6 +1,6 @@
 [package]
 name = "drcom-client"
-version = "1.5.5"
+version = "1.5.6"
 description = "Dr.Lite - 基于 Dr.COM 优化的轻量客户端"
 authors = ["QueYuuuu"]
 edition = "2021"

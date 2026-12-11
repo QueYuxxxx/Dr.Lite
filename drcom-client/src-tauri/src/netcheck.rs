@@ -34,6 +34,8 @@ pub struct NetworkAdapterInfo {
     pub name: String,
     pub description: String,
     pub if_type: u32,
+    #[serde(default)]
+    pub if_index: u32,
     pub ipv4: Option<String>,
     pub ipv6: Option<String>,
     pub mac: String,
@@ -225,10 +227,12 @@ pub fn list_active_adapters() -> Vec<NetworkAdapterInfo> {
             if ipv4.is_some() || ipv6.is_some() {
                 let is_ethernet = a.IfType == 6; // IF_TYPE_ETHERNET_CSMACD
                 let is_wifi = a.IfType == 71; // IF_TYPE_IEEE80211
+                let if_index = unsafe { a.Anonymous1.Anonymous.IfIndex };
                 out.push(NetworkAdapterInfo {
                     name,
                     description,
                     if_type: a.IfType,
+                    if_index,
                     ipv4,
                     ipv6,
                     mac,

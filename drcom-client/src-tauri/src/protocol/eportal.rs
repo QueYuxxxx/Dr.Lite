@@ -536,6 +536,7 @@ mod tests {
             is_wifi_adapter: true,
             portal_url: Some(format!("http://127.0.0.1:{port}/eportal/?wlanacname=AC1")),
             wifi_ssid: None,
+            if_index: 0,
         };
 
         let info = sess.login(&creds).await.unwrap();

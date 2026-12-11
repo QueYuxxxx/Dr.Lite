@@ -238,6 +238,19 @@ pub fn run() {
                 config_path: config_path.clone(),
             });
 
+            if matches!(autostart::sync_autostart_if_enabled(), Ok(true)) {
+                let app_handle = app.handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    let st = app_handle.state::<AppState>();
+                    let _ = st
+                        .manager
+                        .send(ManagerCmd::Log(
+                            "检测到程序路径变更，已自动更新开机自启路径".to_string(),
+                        ))
+                        .await;
+                });
+            }
+
             if start_minimized {
                 if let Some(win) = app.get_webview_window("main") {
                     let _ = win.hide();
@@ -256,26 +269,54 @@ pub fn run() {
                         let ipv6_enabled = cfg.ipv6_enabled;
                         let auto_reconnect = cfg.auto_reconnect;
                         tauri::async_runtime::spawn(async move {
-                            let mut adapter = resolve_adapter_for_login(
-                                selected_adapter.as_deref(),
-                                auth_mode,
-                                10,
-                            )
-                            .await
-                            .ok();
-                            if adapter.is_none() && auth_mode == AuthMode::Wireless && auto_reconnect
-                            {
-                                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
-                                adapter = resolve_adapter_for_login(
+                            let st = app_handle.state::<AppState>();
+                            let _ = st
+                                .manager
+                                .send(ManagerCmd::Log(
+                                    "开机/启动自动登录：正在准备网络连接...".to_string(),
+                                ))
+                                .await;
+
+                            let mut chosen_adapter = None;
+                            for attempt in 1..=6u32 {
+                                if st.manager.get_snapshot().await.state
+                                    != ConnectionState::Disconnected
+                                {
+                                    return;
+                                }
+                                match resolve_adapter_for_login(
                                     selected_adapter.as_deref(),
                                     auth_mode,
                                     10,
                                 )
                                 .await
-                                .ok();
+                                {
+                                    Ok(a) => {
+                                        chosen_adapter = Some(a);
+                                        break;
+                                    }
+                                    Err(err) => {
+                                        let _ = st
+                                            .manager
+                                            .send(ManagerCmd::Log(format!(
+                                                "启动自动登录等待中 ({attempt}/6): {err}"
+                                            )))
+                                            .await;
+                                        if attempt < 6 {
+                                            tokio::time::sleep(std::time::Duration::from_secs(5))
+                                                .await;
+                                        }
+                                    }
+                                }
                             }
-                            if let Some(adapter) = adapter {
-                                if let Ok(creds) = build_credentials(
+
+                            if let Some(adapter) = chosen_adapter {
+                                if st.manager.get_snapshot().await.state
+                                    != ConnectionState::Disconnected
+                                {
+                                    return;
+                                }
+                                match build_credentials(
                                     username,
                                     password,
                                     server_ip,
@@ -283,17 +324,34 @@ pub fn run() {
                                     ipv6_enabled,
                                     auth_mode,
                                 ) {
-                                    let st = app_handle.state::<AppState>();
-                                    let _ = st
-                                        .manager
-                                        .send(ManagerCmd::Login {
-                                            creds,
-                                            auto_reconnect,
-                                            adapter_name: adapter.name.clone(),
-                                            selected_adapter,
-                                        })
-                                        .await;
+                                    Ok(creds) => {
+                                        let _ = st
+                                            .manager
+                                            .send(ManagerCmd::Login {
+                                                creds,
+                                                auto_reconnect,
+                                                adapter_name: adapter.name.clone(),
+                                                selected_adapter,
+                                            })
+                                            .await;
+                                    }
+                                    Err(err) => {
+                                        let _ = st
+                                            .manager
+                                            .send(ManagerCmd::Log(format!(
+                                                "启动自动登录参数准备失败: {err}"
+                                            )))
+                                            .await;
+                                    }
                                 }
+                            } else {
+                                let _ = st
+                                    .manager
+                                    .send(ManagerCmd::Log(
+                                        "启动自动登录未能获取到可用网络，请确认网络就绪后点击立即登录"
+                                            .to_string(),
+                                    ))
+                                    .await;
                             }
                         });
                     }

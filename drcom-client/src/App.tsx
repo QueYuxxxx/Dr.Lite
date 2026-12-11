@@ -619,7 +619,7 @@ export default function App() {
       )}
 
       <div className="footer">
-        <span>Dr.Lite v1.5.5</span>
+        <span>Dr.Lite v1.5.6</span>
         <span>by QueYuuuu</span>
       </div>
 
