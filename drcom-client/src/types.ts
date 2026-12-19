@@ -54,3 +54,12 @@ export interface NetworkAdapterInfo {
   is_ethernet: boolean;
   is_wifi: boolean;
 }
+
+export interface UpdateInfo {
+  current_version: string;
+  latest_version: string;
+  has_update: boolean;
+  download_url: string;
+  release_notes: string;
+  source: string;
+}

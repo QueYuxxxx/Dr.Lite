@@ -3,8 +3,10 @@ pub mod diag;
 pub mod manager;
 pub mod netcheck;
 pub mod protocol;
+pub mod single_instance;
 pub mod storage;
 pub mod tray;
+pub mod updater;
 pub mod wifi;
 
 use crate::manager::{
@@ -30,16 +32,22 @@ struct AppState {
 
 struct TauriSink {
     app: AppHandle,
-    last_state: std::sync::Mutex<Option<ConnectionState>>,
+    last_tray_key: std::sync::Mutex<Option<(ConnectionState, Option<String>)>>,
 }
 
 impl EventSink for TauriSink {
     fn on_snapshot(&self, snapshot: &ClientSnapshot) {
         let _ = self.app.emit("state-changed", snapshot);
-        let mut guard = self.last_state.lock().unwrap();
-        if guard.as_ref() != Some(&snapshot.state) {
-            *guard = Some(snapshot.state.clone());
-            tray::update_tray_state(&self.app, &snapshot.state, &snapshot.status_text);
+        let next_key = (snapshot.state.clone(), snapshot.active_mode.clone());
+        let mut guard = self.last_tray_key.lock().unwrap();
+        if guard.as_ref() != Some(&next_key) {
+            *guard = Some(next_key);
+            tray::update_tray_state(
+                &self.app,
+                &snapshot.state,
+                &snapshot.status_text,
+                snapshot.active_mode.as_deref(),
+            );
         }
     }
 
@@ -211,8 +219,94 @@ async fn export_diagnostics(state: State<'_, AppState>) -> Result<String, String
     Ok(path.display().to_string())
 }
 
+#[tauri::command]
+async fn check_update() -> Result<updater::UpdateInfo, String> {
+    updater::check_for_updates(env!("CARGO_PKG_VERSION")).await
+}
+
+#[tauri::command]
+fn open_external_url(url: String) -> Result<(), String> {
+    updater::open_allowed_url(&url)
+}
+
+pub async fn trigger_login_from_saved_config(app: AppHandle) {
+    let Some(st) = app.try_state::<AppState>() else {
+        return;
+    };
+    let cfg = load_config(&st.config_path);
+    let password = if cfg.encrypted_password.is_empty() {
+        String::new()
+    } else {
+        decrypt_secret(&cfg.encrypted_password).unwrap_or_default()
+    };
+    if cfg.username.trim().is_empty() || password.is_empty() {
+        tray::show_main_window(&app);
+        return;
+    }
+    let server_ip: Ipv4Addr = match cfg.server_ip.trim().parse() {
+        Ok(ip) => ip,
+        Err(_) => {
+            let _ = st
+                .manager
+                .send(ManagerCmd::Log(format!(
+                    "托盘登录失败：无效的认证服务器 IP {}",
+                    cfg.server_ip
+                )))
+                .await;
+            tray::show_main_window(&app);
+            return;
+        }
+    };
+    let adapter = match resolve_adapter_for_login(cfg.selected_adapter.as_deref(), cfg.auth_mode, 12)
+        .await
+    {
+        Ok(a) => a,
+        Err(err) => {
+            let _ = st
+                .manager
+                .send(ManagerCmd::Log(format!("托盘登录失败：{err}")))
+                .await;
+            tray::show_main_window(&app);
+            return;
+        }
+    };
+    match build_credentials(
+        cfg.username,
+        password,
+        server_ip,
+        &adapter,
+        cfg.ipv6_enabled,
+        cfg.auth_mode,
+    ) {
+        Ok(creds) => {
+            let _ = st
+                .manager
+                .send(ManagerCmd::Login {
+                    creds,
+                    auto_reconnect: cfg.auto_reconnect,
+                    adapter_name: adapter.name.clone(),
+                    selected_adapter: cfg.selected_adapter,
+                })
+                .await;
+        }
+        Err(err) => {
+            let _ = st
+                .manager
+                .send(ManagerCmd::Log(format!("托盘登录失败：{err}")))
+                .await;
+            tray::show_main_window(&app);
+        }
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    let Some(_instance_guard) =
+        single_instance::SingleInstanceGuard::acquire("Local\\DrLiteSingleInstanceMutex")
+    else {
+        return;
+    };
+
     let start_minimized = std::env::args().any(|a| a == "--minimized");
 
     tauri::Builder::default()
@@ -225,7 +319,7 @@ pub fn run() {
                     RealNetChecker::new(),
                     TauriSink {
                         app: app.handle().clone(),
-                        last_state: std::sync::Mutex::new(None),
+                        last_tray_key: std::sync::Mutex::new(None),
                     },
                     Some(default_log_path()),
                     ProbePolicy::default(),
@@ -378,6 +472,8 @@ pub fn run() {
             get_autostart,
             set_autostart,
             export_diagnostics,
+            check_update,
+            open_external_url,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

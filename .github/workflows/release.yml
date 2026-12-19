@@ -1,0 +1,57 @@
+name: Release Dr.Lite
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+          cache-dependency-path: drcom-client/package-lock.json
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: drcom-client/src-tauri
+
+      - name: Run Rust unit tests
+        working-directory: drcom-client/src-tauri
+        run: cargo test
+
+      - name: Install frontend dependencies
+        working-directory: drcom-client
+        run: npm ci
+
+      - name: Build Tauri executable
+        working-directory: drcom-client
+        run: npx tauri build --no-bundle
+
+      - name: Prepare release asset
+        shell: pwsh
+        run: |
+          $tag = if ("${{ github.ref_name }}" -match '^v') { "${{ github.ref_name }}" } else { "v1.6.0" }
+          Copy-Item "drcom-client/src-tauri/target/release/DrLite.exe" "DrLite-$tag.exe" -Force
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: DrLite-*.exe
+          generate_release_notes: true

@@ -1,0 +1,6 @@
+{
+  "version": "1.6.0",
+  "download_url": "http://47.94.128.62/drlite/DrLite-v1.6.0.exe",
+  "github_url": "https://github.com/QueYuxxxx/Dr.Lite/releases/tag/v1.6.0",
+  "notes": "单实例保护、休眠唤醒秒级重连、拒绝止损、多源外网探测、托盘直连与自动检查更新"
+}

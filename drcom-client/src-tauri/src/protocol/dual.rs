@@ -88,4 +88,9 @@ impl AuthProvider for DualModeProvider {
             res
         })
     }
+
+    fn release_local(&mut self) {
+        self.wired.release_local();
+        self.active = None;
+    }
 }

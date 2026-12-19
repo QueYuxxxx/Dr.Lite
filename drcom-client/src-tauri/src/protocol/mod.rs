@@ -79,4 +79,5 @@ pub trait AuthProvider: Send + Sync {
     ) -> BoxFuture<'a, Result<LoginSessionInfo, ProtocolError>>;
     fn keepalive_tick<'a>(&'a mut self) -> BoxFuture<'a, Result<(), ProtocolError>>;
     fn logout<'a>(&'a mut self) -> BoxFuture<'a, Result<(), ProtocolError>>;
+    fn release_local(&mut self) {}
 }

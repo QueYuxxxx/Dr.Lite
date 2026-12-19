@@ -71,6 +71,72 @@ impl RealNetChecker {
             .unwrap_or_else(|_| reqwest::Client::new());
         Self { client }
     }
+
+    async fn probe_single(&self, url: &str, expect_204: bool, is_fallback: bool) -> ProbeResult {
+        let t0 = Instant::now();
+        let resp = self.client.get(url).send().await;
+
+        match resp {
+            Ok(r) => {
+                let ms = t0.elapsed().as_millis() as u64;
+                let status = r.status();
+                if status.is_redirection() {
+                    let portal_url = r
+                        .headers()
+                        .get(reqwest::header::LOCATION)
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_string);
+                    return ProbeResult {
+                        kind: ProbeKind::Portal,
+                        latency_ms: Some(ms),
+                        detail: format!("HTTP {} 重定向（门户拦截）", status.as_u16()),
+                        portal_url,
+                    };
+                }
+                if expect_204 && status.as_u16() == 204 {
+                    return ProbeResult {
+                        kind: ProbeKind::Online,
+                        latency_ms: Some(ms),
+                        detail: "外网 HTTP 探测通过（备用节点）".to_string(),
+                        portal_url: None,
+                    };
+                }
+                let body = r.text().await.unwrap_or_default();
+                if !expect_204 && status.is_success() && body.contains("Microsoft") {
+                    ProbeResult {
+                        kind: ProbeKind::Online,
+                        latency_ms: Some(ms),
+                        detail: if is_fallback {
+                            "外网 HTTP 探测通过（备用节点）".to_string()
+                        } else {
+                            "外网 HTTP 探测通过".to_string()
+                        },
+                        portal_url: None,
+                    }
+                } else if body.to_lowercase().contains("<html") || body.contains("Dr.COM") {
+                    ProbeResult {
+                        kind: ProbeKind::Portal,
+                        latency_ms: Some(ms),
+                        detail: "被校园网认证门户拦截".to_string(),
+                        portal_url: extract_meta_refresh(&body),
+                    }
+                } else {
+                    ProbeResult {
+                        kind: ProbeKind::NoInternet,
+                        latency_ms: Some(ms),
+                        detail: format!("非预期响应 HTTP {}", status.as_u16()),
+                        portal_url: None,
+                    }
+                }
+            }
+            Err(e) => ProbeResult {
+                kind: ProbeKind::NoInternet,
+                latency_ms: None,
+                detail: format!("探测失败: {e}"),
+                portal_url: None,
+            },
+        }
+    }
 }
 
 impl NetChecker for RealNetChecker {
@@ -90,61 +156,24 @@ impl NetChecker for RealNetChecker {
                 };
             }
 
-            let t0 = Instant::now();
-            let resp = self
-                .client
-                .get("http://www.msftconnecttest.com/connecttest.txt")
-                .send()
+            let primary = self
+                .probe_single("http://www.msftconnecttest.com/connecttest.txt", false, false)
                 .await;
-
-            match resp {
-                Ok(r) => {
-                    let ms = t0.elapsed().as_millis() as u64;
-                    let status = r.status();
-                    if status.is_redirection() {
-                        let portal_url = r
-                            .headers()
-                            .get(reqwest::header::LOCATION)
-                            .and_then(|v| v.to_str().ok())
-                            .map(str::to_string);
-                        return ProbeResult {
-                            kind: ProbeKind::Portal,
-                            latency_ms: Some(ms),
-                            detail: format!("HTTP {} 重定向（门户拦截）", status.as_u16()),
-                            portal_url,
-                        };
-                    }
-                    let body = r.text().await.unwrap_or_default();
-                    if status.is_success() && body.contains("Microsoft") {
-                        ProbeResult {
-                            kind: ProbeKind::Online,
-                            latency_ms: Some(ms),
-                            detail: "外网 HTTP 探测通过".to_string(),
-                            portal_url: None,
-                        }
-                    } else if body.to_lowercase().contains("<html") || body.contains("Dr.COM") {
-                        ProbeResult {
-                            kind: ProbeKind::Portal,
-                            latency_ms: Some(ms),
-                            detail: "被校园网认证门户拦截".to_string(),
-                            portal_url: extract_meta_refresh(&body),
-                        }
-                    } else {
-                        ProbeResult {
-                            kind: ProbeKind::NoInternet,
-                            latency_ms: Some(ms),
-                            detail: format!("非预期响应 HTTP {}", status.as_u16()),
-                            portal_url: None,
-                        }
-                    }
-                }
-                Err(e) => ProbeResult {
-                    kind: ProbeKind::NoInternet,
-                    latency_ms: None,
-                    detail: format!("探测失败: {e}"),
-                    portal_url: None,
-                },
+            if primary.kind != ProbeKind::NoInternet {
+                return primary;
             }
+
+            for fallback_url in [
+                "http://connect.rom.miui.com/generate_204",
+                "http://connectivitycheck.platform.hicloud.com/generate_204",
+            ] {
+                let res = self.probe_single(fallback_url, true, true).await;
+                if res.kind != ProbeKind::NoInternet {
+                    return res;
+                }
+            }
+
+            primary
         })
     }
 }

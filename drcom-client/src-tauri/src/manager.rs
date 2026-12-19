@@ -8,8 +8,8 @@ use std::io::Write;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
-use tokio::sync::{mpsc, Mutex, RwLock};
+use std::time::{Duration, Instant, SystemTime};
+use tokio::sync::{mpsc, oneshot, Mutex, RwLock};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
@@ -79,6 +79,8 @@ pub enum ManagerCmd {
     Logout,
     ProbeNow,
     Log(String),
+    SystemResumed,
+    Shutdown(oneshot::Sender<()>),
 }
 
 #[derive(Debug, Clone)]
@@ -149,6 +151,7 @@ impl ConnectionManager {
             consecutive_keepalive_failures: 0,
             reconnect_attempt: 0,
             next_reconnect_at: None,
+            last_wall_clock: SystemTime::now(),
         };
 
         tokio::spawn(actor.run(cmd_rx));
@@ -193,6 +196,7 @@ struct ManagerActor<P, N, S> {
     consecutive_keepalive_failures: u32,
     reconnect_attempt: u32,
     next_reconnect_at: Option<Instant>,
+    last_wall_clock: SystemTime,
 }
 
 impl<P: AuthProvider, N: NetChecker, S: EventSink> ManagerActor<P, N, S> {
@@ -204,7 +208,9 @@ impl<P: AuthProvider, N: NetChecker, S: EventSink> ManagerActor<P, N, S> {
         loop {
             tokio::select! {
                 Some(cmd) = cmd_rx.recv() => {
-                    self.handle_cmd(cmd).await;
+                    if self.handle_cmd(cmd).await {
+                        break;
+                    }
                 }
                 _ = keepalive_interval.tick() => {
                     self.on_keepalive_tick().await;
@@ -219,7 +225,7 @@ impl<P: AuthProvider, N: NetChecker, S: EventSink> ManagerActor<P, N, S> {
         }
     }
 
-    async fn handle_cmd(&mut self, cmd: ManagerCmd) {
+    async fn handle_cmd(&mut self, cmd: ManagerCmd) -> bool {
         match cmd {
             ManagerCmd::Login {
                 creds,
@@ -283,7 +289,25 @@ impl<P: AuthProvider, N: NetChecker, S: EventSink> ManagerActor<P, N, S> {
                     } else {
                         match res {
                             Ok(()) => self.log("AC 已确认注销 (0x04)，已释放 UDP/61440").await,
-                            Err(e) => {
+                            Err(ProtocolError::Rejected { code, message }) => {
+                let msg = format!(
+                    "认证被服务器拒绝 (0x{code:02x}): {message}，已停止自动重连，请检查学号密码或账号状态"
+                );
+                self.log(&msg).await;
+                self.active_creds = None;
+                self.online_since = None;
+                self.next_reconnect_at = None;
+                self.reconnect_attempt = 0;
+                self.consecutive_keepalive_failures = 0;
+                self.update_snapshot(|s| {
+                    s.state = ConnectionState::Disconnected;
+                    s.status_text = "认证被拒绝".to_string();
+                    s.last_error = Some(format!("服务器拒绝认证: {message}"));
+                    s.online_seconds = 0;
+                })
+                .await;
+            }
+            Err(e) => {
                                 self.log(&format!("注销未获 AC 确认 ({e})，已释放本地 UDP/61440"))
                                     .await;
                             }
@@ -310,7 +334,19 @@ impl<P: AuthProvider, N: NetChecker, S: EventSink> ManagerActor<P, N, S> {
             ManagerCmd::Log(msg) => {
                 self.log(&msg).await;
             }
+            ManagerCmd::SystemResumed => {
+                self.handle_system_resume().await;
+            }
+            ManagerCmd::Shutdown(tx) => {
+                self.auto_reconnect = false;
+                self.active_creds = None;
+                self.next_reconnect_at = None;
+                self.provider.lock().await.release_local();
+                let _ = tx.send(());
+                return true;
+            }
         }
+        false
     }
 
     async fn perform_login(&mut self, creds: &LoginCredentials) {
@@ -365,7 +401,25 @@ impl<P: AuthProvider, N: NetChecker, S: EventSink> ManagerActor<P, N, S> {
                             })
                             .await;
                         }
-                        Err(e) => {
+                        Err(ProtocolError::Rejected { code, message }) => {
+                let msg = format!(
+                    "认证被服务器拒绝 (0x{code:02x}): {message}，已停止自动重连，请检查学号密码或账号状态"
+                );
+                self.log(&msg).await;
+                self.active_creds = None;
+                self.online_since = None;
+                self.next_reconnect_at = None;
+                self.reconnect_attempt = 0;
+                self.consecutive_keepalive_failures = 0;
+                self.update_snapshot(|s| {
+                    s.state = ConnectionState::Disconnected;
+                    s.status_text = "认证被拒绝".to_string();
+                    s.last_error = Some(format!("服务器拒绝认证: {message}"));
+                    s.online_seconds = 0;
+                })
+                .await;
+            }
+            Err(e) => {
                             self.log(&format!("登录后首轮保活异常: {e}")).await;
                         }
                     }
@@ -454,6 +508,24 @@ impl<P: AuthProvider, N: NetChecker, S: EventSink> ManagerActor<P, N, S> {
                 })
                 .await;
             }
+            Err(ProtocolError::Rejected { code, message }) => {
+                let msg = format!(
+                    "认证被服务器拒绝 (0x{code:02x}): {message}，已停止自动重连，请检查学号密码或账号状态"
+                );
+                self.log(&msg).await;
+                self.active_creds = None;
+                self.online_since = None;
+                self.next_reconnect_at = None;
+                self.reconnect_attempt = 0;
+                self.consecutive_keepalive_failures = 0;
+                self.update_snapshot(|s| {
+                    s.state = ConnectionState::Disconnected;
+                    s.status_text = "认证被拒绝".to_string();
+                    s.last_error = Some(format!("服务器拒绝认证: {message}"));
+                    s.online_seconds = 0;
+                })
+                .await;
+            }
             Err(e) => {
                 let msg = e.to_string();
                 self.log(&format!("登录失败: {msg}")).await;
@@ -485,6 +557,24 @@ impl<P: AuthProvider, N: NetChecker, S: EventSink> ManagerActor<P, N, S> {
                 self.consecutive_keepalive_failures = 0;
                 self.update_snapshot(|s| {
                     s.last_heartbeat_at = Some(Local::now().format("%H:%M:%S").to_string());
+                })
+                .await;
+            }
+            Err(ProtocolError::Rejected { code, message }) => {
+                let msg = format!(
+                    "认证被服务器拒绝 (0x{code:02x}): {message}，已停止自动重连，请检查学号密码或账号状态"
+                );
+                self.log(&msg).await;
+                self.active_creds = None;
+                self.online_since = None;
+                self.next_reconnect_at = None;
+                self.reconnect_attempt = 0;
+                self.consecutive_keepalive_failures = 0;
+                self.update_snapshot(|s| {
+                    s.state = ConnectionState::Disconnected;
+                    s.status_text = "认证被拒绝".to_string();
+                    s.last_error = Some(format!("服务器拒绝认证: {message}"));
+                    s.online_seconds = 0;
                 })
                 .await;
             }
@@ -532,7 +622,52 @@ impl<P: AuthProvider, N: NetChecker, S: EventSink> ManagerActor<P, N, S> {
         }
     }
 
+    async fn handle_system_resume(&mut self) {
+        let state = self.snapshot.read().await.state.clone();
+        match state {
+            ConnectionState::Reconnecting if self.active_creds.is_some() => {
+                self.log("检测到系统休眠唤醒，立即尝试重连...").await;
+                self.reconnect_attempt = 0;
+                self.next_reconnect_at = Some(Instant::now());
+            }
+            ConnectionState::Online => {
+                self.log("检测到系统休眠唤醒，立即检测网络连通性...").await;
+                let probe = self.net_checker.probe_http().await;
+                let is_ok = probe.kind == ProbeKind::Online;
+                self.update_snapshot(|s| {
+                    s.last_probe = Some(probe);
+                })
+                .await;
+                if !is_ok && self.auto_reconnect && self.active_creds.is_some() {
+                    self.log("休眠唤醒后检测到网络已断开，立即开始重连...").await;
+                    self.online_since = None;
+                    self.consecutive_probe_failures = 0;
+                    self.consecutive_keepalive_failures = 0;
+                    self.reconnect_attempt = 0;
+                    self.next_reconnect_at = Some(Instant::now());
+                    self.update_snapshot(|s| {
+                        s.state = ConnectionState::Reconnecting;
+                        s.status_text = "唤醒重连中...".to_string();
+                        s.online_seconds = 0;
+                        s.last_error = Some("休眠唤醒后网络已断开".to_string());
+                    })
+                    .await;
+                }
+            }
+            _ => {}
+        }
+    }
+
     async fn on_ui_tick(&mut self) {
+        let now_wall = SystemTime::now();
+        let wall_delta = now_wall
+            .duration_since(self.last_wall_clock)
+            .unwrap_or_default();
+        self.last_wall_clock = now_wall;
+        if wall_delta >= Duration::from_secs(25) {
+            self.handle_system_resume().await;
+        }
+
         if let Some(since) = self.online_since {
             let secs = since.elapsed().as_secs();
             self.update_snapshot(|s| {
@@ -1196,5 +1331,176 @@ mod tests {
         let logs = mgr.get_logs().await;
         assert!(logs.iter().any(|l| l.contains("已停止自动重连并释放本地会话")));
         assert!(!logs.iter().any(|l| l.contains("AC 已确认注销")));
+    }
+
+    struct RejectingProvider;
+    impl AuthProvider for RejectingProvider {
+        fn name(&self) -> &'static str {
+            "RejectingMock"
+        }
+        fn login<'a>(
+            &'a mut self,
+            _creds: &'a LoginCredentials,
+        ) -> ProtoBoxFuture<'a, Result<LoginSessionInfo, ProtocolError>> {
+            Box::pin(async {
+                Err(ProtocolError::Rejected {
+                    code: 0x05,
+                    message: "密码错误或账号欠费".to_string(),
+                })
+            })
+        }
+        fn keepalive_tick<'a>(&'a mut self) -> ProtoBoxFuture<'a, Result<(), ProtocolError>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn logout<'a>(&'a mut self) -> ProtoBoxFuture<'a, Result<(), ProtocolError>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    #[tokio::test]
+    async fn rejected_login_stops_auto_reconnect() {
+        let mgr = ConnectionManager::spawn_with_options(
+            RejectingProvider,
+            MockNetChecker::new(Arc::new(AtomicBool::new(true)), "10.6.25.21"),
+            NoopSink,
+            None,
+            ProbePolicy {
+                max_attempts: 1,
+                interval: Duration::from_millis(5),
+                initial_keepalive_delay: Duration::from_millis(5),
+                ..ProbePolicy::default()
+            },
+        );
+
+        mgr.send(ManagerCmd::Login {
+            creds: dummy_creds(),
+            auto_reconnect: true,
+            adapter_name: "以太网".to_string(),
+            selected_adapter: None,
+        })
+        .await
+        .unwrap();
+
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let snap = mgr.get_snapshot().await;
+        assert_eq!(snap.state, ConnectionState::Disconnected);
+        assert_eq!(snap.status_text, "认证被拒绝");
+        assert!(snap.last_error.unwrap_or_default().contains("密码错误"));
+        let logs = mgr.get_logs().await;
+        assert!(logs.iter().any(|l| l.contains("已停止自动重连")));
+    }
+
+    #[tokio::test]
+    async fn system_resume_triggers_immediate_reconnect_when_offline() {
+        let online = Arc::new(AtomicBool::new(true));
+        let login_calls = Arc::new(AtomicUsize::new(0));
+        let keepalive_calls = Arc::new(AtomicUsize::new(0));
+        let logout_calls = Arc::new(AtomicUsize::new(0));
+
+        let mgr = ConnectionManager::spawn_with_options(
+            MockProvider {
+                port_busy: Arc::new(AtomicBool::new(false)),
+                login_calls: login_calls.clone(),
+                keepalive_calls,
+                logout_calls,
+            },
+            MockNetChecker::new(online.clone(), "10.6.25.21"),
+            NoopSink,
+            None,
+            ProbePolicy {
+                max_attempts: 2,
+                interval: Duration::from_millis(10),
+                initial_keepalive_delay: Duration::from_millis(10),
+                ..ProbePolicy::default()
+            },
+        );
+
+        mgr.send(ManagerCmd::Login {
+            creds: dummy_creds(),
+            auto_reconnect: true,
+            adapter_name: "以太网".to_string(),
+            selected_adapter: None,
+        })
+        .await
+        .unwrap();
+
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(mgr.get_snapshot().await.state, ConnectionState::Online);
+        assert_eq!(login_calls.load(Ordering::SeqCst), 1);
+
+        // Simulate sleep -> offline -> resume
+        online.store(false, Ordering::SeqCst);
+        mgr.send(ManagerCmd::SystemResumed).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(60)).await;
+
+        // Back online before 1s ui_tick triggers immediate reconnect
+        online.store(true, Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(1250)).await;
+
+        assert_eq!(mgr.get_snapshot().await.state, ConnectionState::Online);
+        assert!(login_calls.load(Ordering::SeqCst) >= 2);
+    }
+
+    struct ReleaseTrackingProvider {
+        logout_calls: Arc<AtomicUsize>,
+        release_calls: Arc<AtomicUsize>,
+    }
+
+    impl AuthProvider for ReleaseTrackingProvider {
+        fn name(&self) -> &'static str {
+            "ReleaseTrackingMock"
+        }
+        fn login<'a>(
+            &'a mut self,
+            creds: &'a LoginCredentials,
+        ) -> ProtoBoxFuture<'a, Result<LoginSessionInfo, ProtocolError>> {
+            Box::pin(async move {
+                Ok(LoginSessionInfo {
+                    server_ip: creds.server_ip,
+                    client_ip: creds.client_ip,
+                    server_ipv6: None,
+                    mode_label: "Mock".to_string(),
+                })
+            })
+        }
+        fn keepalive_tick<'a>(&'a mut self) -> ProtoBoxFuture<'a, Result<(), ProtocolError>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn logout<'a>(&'a mut self) -> ProtoBoxFuture<'a, Result<(), ProtocolError>> {
+            Box::pin(async move {
+                self.logout_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            })
+        }
+        fn release_local(&mut self) {
+            self.release_calls.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    #[tokio::test]
+    async fn shutdown_releases_local_without_sending_logout() {
+        let logout_calls = Arc::new(AtomicUsize::new(0));
+        let release_calls = Arc::new(AtomicUsize::new(0));
+        let mgr = ConnectionManager::spawn_with_options(
+            ReleaseTrackingProvider {
+                logout_calls: logout_calls.clone(),
+                release_calls: release_calls.clone(),
+            },
+            MockNetChecker::new(Arc::new(AtomicBool::new(true)), "10.6.25.21"),
+            NoopSink,
+            None,
+            ProbePolicy {
+                max_attempts: 1,
+                interval: Duration::from_millis(5),
+                initial_keepalive_delay: Duration::from_millis(5),
+                ..ProbePolicy::default()
+            },
+        );
+
+        let (tx, rx) = oneshot::channel();
+        mgr.send(ManagerCmd::Shutdown(tx)).await.unwrap();
+        rx.await.unwrap();
+        assert_eq!(release_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(logout_calls.load(Ordering::SeqCst), 0);
     }
 }

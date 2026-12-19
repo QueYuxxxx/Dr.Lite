@@ -348,4 +348,8 @@ impl AuthProvider for Drcom0xSession {
             }
         })
     }
+
+    fn release_local(&mut self) {
+        self.reset_socket();
+    }
 }

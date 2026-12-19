@@ -1,6 +1,6 @@
 [package]
 name = "drcom-client"
-version = "1.5.6"
+version = "1.6.0"
 description = "Dr.Lite - 基于 Dr.COM 优化的轻量客户端"
 authors = ["QueYuuuu"]
 edition = "2021"
@@ -38,6 +38,8 @@ windows-sys = { version = "0.59", features = [
     "Win32_NetworkManagement_IpHelper",
     "Win32_NetworkManagement_Ndis",
     "Win32_Networking_WinSock",
+    "Win32_System_Threading",
+    "Win32_UI_WindowsAndMessaging",
 ] }
 
 [profile.release]

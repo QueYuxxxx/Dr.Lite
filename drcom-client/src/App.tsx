@@ -1,7 +1,13 @@
 import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import type { ClientSnapshot, NetworkAdapterInfo, ProbeKind, UiConfig } from "./types";
+import type {
+  ClientSnapshot,
+  NetworkAdapterInfo,
+  ProbeKind,
+  UiConfig,
+  UpdateInfo,
+} from "./types";
 
 type Tab = "overview" | "settings" | "logs";
 type ThemeMode = "system" | "dark" | "light";
@@ -64,6 +70,10 @@ export default function App() {
   const [showPwd, setShowPwd] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null);
+  const [updateDismissed, setUpdateDismissed] = useState(false);
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const autoCheckedRef = useRef(false);
   const toastTimer = useRef<number | null>(null);
 
   const [snap, setSnap] = useState<ClientSnapshot>({
@@ -141,23 +151,28 @@ export default function App() {
     const unlistenLog = listen<string>("log-entry", (ev) => {
       setLogs((prev) => [...prev.slice(-299), ev.payload]);
     });
-    const unlistenTray = listen<string>("tray-action", async (ev) => {
-      if (ev.payload === "logout") {
-        await invoke("logout");
-      } else if (ev.payload === "login") {
-        const latest = await invoke<UiConfig>("get_config");
-        if (latest.username && latest.password) {
-          await invoke("login", { cfg: latest });
-        }
-      }
-    });
 
     return () => {
       unlistenSnap.then((f) => f());
       unlistenLog.then((f) => f());
-      unlistenTray.then((f) => f());
     };
   }, []);
+
+  useEffect(() => {
+    if (snap.state !== "ONLINE" || autoCheckedRef.current) {
+      return;
+    }
+    autoCheckedRef.current = true;
+    invoke<UpdateInfo>("check_update")
+      .then((info) => {
+        if (info.has_update) {
+          setUpdateInfo(info);
+        }
+      })
+      .catch(() => {
+        // Silent failure when offline or unreachable
+      });
+  }, [snap.state]);
 
   useEffect(() => {
     if (logRef.current) {
@@ -248,6 +263,34 @@ export default function App() {
     }
   }
 
+  async function handleCheckUpdate() {
+    if (checkingUpdate) return;
+    setCheckingUpdate(true);
+    try {
+      const info = await invoke<UpdateInfo>("check_update");
+      if (info.has_update) {
+        setUpdateInfo(info);
+        setUpdateDismissed(false);
+        showToast(`发现新版本 v${info.latest_version}`);
+      } else {
+        showToast(`当前已是最新版本 v${info.current_version}`);
+      }
+    } catch (e) {
+      showToast(String(e));
+    } finally {
+      setCheckingUpdate(false);
+    }
+  }
+
+  async function handleOpenUpdateUrl() {
+    if (!updateInfo?.download_url) return;
+    try {
+      await invoke("open_external_url", { url: updateInfo.download_url });
+    } catch (e) {
+      setErrorMsg(String(e));
+    }
+  }
+
   const ipv4Display = snap.client_ip ?? activeAdapter?.ipv4 ?? "-";
   const macDisplay = snap.mac ?? activeAdapter?.mac ?? "-";
   const probeBadge = snap.last_probe ? probeBadgeInfo(snap.last_probe.kind) : null;
@@ -288,6 +331,34 @@ export default function App() {
 
       {(errorMsg || snap.last_error) && (
         <div className="alert">{errorMsg ?? snap.last_error}</div>
+      )}
+
+      {updateInfo?.has_update && !updateDismissed && (
+        <div className="update-banner">
+          <div className="update-banner-text">
+            <strong>发现新版本 v{updateInfo.latest_version}</strong>
+            <span>
+              {updateInfo.release_notes
+                ? ` · ${updateInfo.release_notes}`
+                : ""}
+            </span>
+          </div>
+          <div className="update-banner-actions">
+            <button
+              className="btn btn-primary btn-sm"
+              onClick={handleOpenUpdateUrl}
+            >
+              前往下载
+            </button>
+            <button
+              className="update-close"
+              title="忽略本次提示"
+              onClick={() => setUpdateDismissed(true)}
+            >
+              ×
+            </button>
+          </div>
+        </div>
       )}
 
       <div className="tabs">
@@ -571,9 +642,18 @@ export default function App() {
             )}
           </div>
 
-          <button className="btn btn-primary" onClick={handleSaveSettings}>
-            保存设置
-          </button>
+          <div className="settings-actions">
+            <button className="btn btn-primary" onClick={handleSaveSettings}>
+              保存设置
+            </button>
+            <button
+              className="btn btn-ghost"
+              disabled={checkingUpdate}
+              onClick={handleCheckUpdate}
+            >
+              {checkingUpdate ? "检查中..." : "检查更新"}
+            </button>
+          </div>
         </div>
       )}
 
@@ -619,7 +699,7 @@ export default function App() {
       )}
 
       <div className="footer">
-        <span>Dr.Lite v1.5.6</span>
+        <span>Dr.Lite v1.6.0</span>
         <span>by QueYuuuu</span>
       </div>
 
