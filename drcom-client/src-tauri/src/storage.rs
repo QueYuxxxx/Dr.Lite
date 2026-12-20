@@ -16,7 +16,7 @@ pub struct AppConfig {
     pub server_ip: String,
     pub auto_login: bool,
     pub auto_reconnect: bool,
-    /// Deferred until campus IPv6 resumes; kept false by default.
+    /// Whether IPv6 dual-stack authentication is enabled (true by default).
     pub ipv6_enabled: bool,
     pub auth_mode: AuthMode,
     pub selected_adapter: Option<String>,
@@ -171,7 +171,7 @@ mod tests {
 
     #[test]
     fn config_save_has_no_utf8_bom() {
-        let dir = std::path::PathBuf::from(r"d:\Apps\.gemini\antigravity\scratch\Dr.com\.tmp\test-cfg");
+        let dir = std::env::temp_dir().join(format!("drlite-test-cfg-{}", std::process::id()));
         let path = dir.join("config.json");
         let cfg = AppConfig {
             username: "202600000001".to_string(),

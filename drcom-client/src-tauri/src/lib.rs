@@ -138,7 +138,9 @@ async fn resolve_adapter_for_login(
             Err("当前未检测到有效有线网络连接，请检查网线是否插好".to_string())
         }
         AuthMode::Wireless => {
-            wifi::connect_wifi(CAMPUS_WIFI_SSID)?;
+            tokio::task::spawn_blocking(|| wifi::connect_wifi(CAMPUS_WIFI_SSID))
+                .await
+                .map_err(|e| format!("Wi-Fi 连接任务异常: {e}"))??;
             for _ in 0..max_wait_secs {
                 tokio::time::sleep(std::time::Duration::from_secs(1)).await;
                 let adapters = list_active_adapters();
@@ -212,6 +214,7 @@ async fn export_diagnostics(state: State<'_, AppState>) -> Result<String, String
     let path = diag::export_diagnostic_report(
         env!("CARGO_PKG_VERSION"),
         &snap.status_text,
+        snap.active_mode.as_deref(),
         &snap.server_ip,
         snap.last_probe.as_ref(),
         &logs,

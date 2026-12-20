@@ -278,13 +278,16 @@ impl AuthProvider for EportalSession {
     ) -> BoxFuture<'a, Result<LoginSessionInfo, ProtocolError>> {
         Box::pin(async move {
             if let Some(ref ssid) = creds.wifi_ssid {
-                let _ = wifi::connect_wifi(ssid);
+                let ssid_owned = ssid.clone();
+                let _ = tokio::task::spawn_blocking(move || wifi::connect_wifi(&ssid_owned)).await;
             }
 
             let live_ip = creds.client_ip.to_string();
             let live_mac = format_mac_dash(&creds.mac);
 
-            let wifi_st = wifi::query_wifi_status();
+            let wifi_st = tokio::task::spawn_blocking(wifi::query_wifi_status)
+                .await
+                .unwrap_or_default();
             let portal_hint = match creds.portal_url.clone() {
                 Some(u) => Some(u),
                 None => match self.discover_portal_url().await {
@@ -396,7 +399,7 @@ impl AuthProvider for EportalSession {
             } else {
                 format!("{decoded} (HTTP {http_status}, body={snippet}) | {diag_ctx}")
             };
-            Err(ProtocolError::Rejected { code: 0, message })
+            Err(ProtocolError::InvalidPacket(message))
         })
     }
 

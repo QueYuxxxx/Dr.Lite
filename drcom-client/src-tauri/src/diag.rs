@@ -6,6 +6,7 @@ use std::path::PathBuf;
 pub fn export_diagnostic_report(
     app_version: &str,
     status_label: &str,
+    active_mode: Option<&str>,
     server_ip: &str,
     last_probe: Option<&ProbeResult>,
     logs: &[String],
@@ -22,7 +23,12 @@ pub fn export_diagnostic_report(
     out.push_str(&format!("生成时间: {}\n", now.format("%Y-%m-%d %H:%M:%S")));
     out.push_str(&format!("客户端版本: {app_version}\n"));
     out.push_str(&format!("当前状态: {status_label}\n"));
-    out.push_str(&format!("认证服务器: {server_ip}:61440\n"));
+    out.push_str(&format!("当前模式: {}\n", active_mode.unwrap_or("未连接")));
+    if active_mode.is_some_and(|m| m.contains("无线")) {
+        out.push_str(&format!("认证服务器: {server_ip}\n"));
+    } else {
+        out.push_str(&format!("认证服务器: {server_ip}:61440\n"));
+    }
     if let Some(p) = last_probe {
         out.push_str(&format!(
             "最近外网探测: {:?} ({}ms) - {}\n",
@@ -40,23 +46,25 @@ pub fn export_diagnostic_report(
         out.push_str("无无线网卡或 WLAN 服务未启用\n");
     } else {
         out.push_str(&format!(
-            "connected={} ssid={} state={} mac={} degraded={} transitional={}\n",
+            "connected={} ssid={} state={} mac={} degraded={} transitional={} radio_off={}\n",
             w.connected,
             if w.ssid.is_empty() { "-" } else { &w.ssid },
             if w.state.is_empty() { "-" } else { &w.state },
             if w.mac.is_empty() { "-" } else { &w.mac },
             w.degraded,
             w.transitional,
+            w.radio_off,
         ));
     }
 
     out.push_str("\n--- 活跃网卡信息 ---\n");
     for a in list_active_adapters() {
         out.push_str(&format!(
-            "- {} [{}] ifType={} MAC={} IPv4={} IPv6={}\n",
+            "- {} [{}] ifType={} ifIndex={} MAC={} IPv4={} IPv6={}\n",
             a.name,
             a.description,
             a.if_type,
+            a.if_index,
             a.mac,
             a.ipv4.as_deref().unwrap_or("-"),
             a.ipv6.as_deref().unwrap_or("-"),

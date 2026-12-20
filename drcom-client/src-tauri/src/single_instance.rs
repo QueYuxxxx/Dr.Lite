@@ -47,8 +47,12 @@ impl Drop for SingleInstanceGuard {
 }
 
 fn wake_existing_window(title: &str) {
+    let wide_class = to_wide("Window Class");
     let wide_title = to_wide(title);
-    let hwnd: HWND = unsafe { FindWindowW(std::ptr::null(), wide_title.as_ptr()) };
+    let mut hwnd: HWND = unsafe { FindWindowW(wide_class.as_ptr(), wide_title.as_ptr()) };
+    if hwnd.is_null() {
+        hwnd = unsafe { FindWindowW(std::ptr::null(), wide_title.as_ptr()) };
+    }
     if !hwnd.is_null() {
         unsafe {
             ShowWindow(hwnd, SW_SHOW);

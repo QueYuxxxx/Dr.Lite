@@ -106,7 +106,17 @@ export default function App() {
   const logRef = useRef<HTMLDivElement | null>(null);
 
   const activeAdapter =
-    adapters.find((a) => a.name === cfg.selected_adapter) ??
+    (snap.adapter_name
+      ? adapters.find((a) => a.name === snap.adapter_name)
+      : undefined) ??
+    (cfg.selected_adapter
+      ? adapters.find((a) => a.name === cfg.selected_adapter)
+      : undefined) ??
+    (cfg.auth_mode === "wireless"
+      ? adapters.find((a) => a.is_wifi && a.ipv4) ??
+        adapters.find((a) => a.is_wifi)
+      : adapters.find((a) => a.is_ethernet && a.ipv4) ??
+        adapters.find((a) => a.is_ethernet)) ??
     adapters.find((a) => a.ipv4) ??
     adapters[0];
 
@@ -699,7 +709,7 @@ export default function App() {
       )}
 
       <div className="footer">
-        <span>Dr.Lite v1.6.0</span>
+        <span>Dr.Lite v1.6.1</span>
         <span>by QueYuuuu</span>
       </div>
 

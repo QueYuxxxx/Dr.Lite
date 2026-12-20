@@ -253,6 +253,11 @@ impl<P: AuthProvider, N: NetChecker, S: EventSink> ManagerActor<P, N, S> {
                             .join(":"),
                     );
                     s.adapter_name = Some(adapter_name);
+                    s.active_mode = Some(if is_wireless {
+                        "无线 ePortal".to_string()
+                    } else {
+                        "有线 0x 双栈".to_string()
+                    });
                     s.last_error = None;
                     if is_wireless {
                         s.last_heartbeat_at = None;
@@ -274,6 +279,7 @@ impl<P: AuthProvider, N: NetChecker, S: EventSink> ManagerActor<P, N, S> {
                     self.update_snapshot(|s| {
                         s.state = ConnectionState::Disconnected;
                         s.status_text = "已停止保活".to_string();
+                        s.active_mode = None;
                         s.online_seconds = 0;
                         s.last_error = None;
                     })
@@ -316,6 +322,7 @@ impl<P: AuthProvider, N: NetChecker, S: EventSink> ManagerActor<P, N, S> {
                     self.update_snapshot(|s| {
                         s.state = ConnectionState::Disconnected;
                         s.status_text = "已注销".to_string();
+                        s.active_mode = None;
                         s.online_seconds = 0;
                         s.last_error = None;
                     })
@@ -616,7 +623,9 @@ impl<P: AuthProvider, N: NetChecker, S: EventSink> ManagerActor<P, N, S> {
             .await;
             if self.consecutive_probe_failures >= 2 && self.auto_reconnect {
                 self.log("检测到连续掉线/假在线，准备自动重连...").await;
-                let _ = self.provider.lock().await.logout().await;
+                if self.last_auth_mode != Some(AuthMode::Wireless) {
+                    let _ = self.provider.lock().await.logout().await;
+                }
                 self.schedule_reconnect("真实外网探测连续失败").await;
             }
         }
@@ -689,7 +698,10 @@ impl<P: AuthProvider, N: NetChecker, S: EventSink> ManagerActor<P, N, S> {
 
                     let Some(adapter) = picked else {
                         if creds.auth_mode == AuthMode::Wireless {
-                            let _ = crate::wifi::connect_wifi(CAMPUS_WIFI_SSID);
+                            let _ = tokio::task::spawn_blocking(|| {
+                                crate::wifi::connect_wifi(CAMPUS_WIFI_SSID)
+                            })
+                            .await;
                             self.log(
                                 "重连等待：未检测到已连校园 Wi-Fi，已尝试自动连接 XSYU_WLAN，稍后重试",
                             )
@@ -1502,5 +1514,47 @@ mod tests {
         rx.await.unwrap();
         assert_eq!(release_calls.load(Ordering::SeqCst), 1);
         assert_eq!(logout_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn login_presets_active_mode_and_logout_clears_it() {
+        let mgr = ConnectionManager::spawn_with_options(
+            FlakyIpRecordingProvider {
+                fail_first: Arc::new(AtomicBool::new(true)),
+                seen_ips: Arc::new(std::sync::Mutex::new(Vec::new())),
+            },
+            MockNetChecker::new(Arc::new(AtomicBool::new(true)), "10.0.0.10"),
+            NoopSink,
+            None,
+            ProbePolicy {
+                max_attempts: 1,
+                interval: Duration::from_millis(5),
+                initial_keepalive_delay: Duration::from_millis(5),
+                ..ProbePolicy::default()
+            },
+        );
+
+        let mut creds = dummy_creds();
+        creds.auth_mode = AuthMode::Wireless;
+        creds.is_wifi_adapter = true;
+        mgr.send(ManagerCmd::Login {
+            creds,
+            auto_reconnect: true,
+            adapter_name: "WLAN".to_string(),
+            selected_adapter: None,
+        })
+        .await
+        .unwrap();
+
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let snap1 = mgr.get_snapshot().await;
+        assert_eq!(snap1.state, ConnectionState::Reconnecting);
+        assert_eq!(snap1.active_mode.as_deref(), Some("无线 ePortal"));
+
+        mgr.send(ManagerCmd::Logout).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let snap2 = mgr.get_snapshot().await;
+        assert_eq!(snap2.state, ConnectionState::Disconnected);
+        assert!(snap2.active_mode.is_none());
     }
 }
