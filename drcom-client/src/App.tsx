@@ -73,6 +73,7 @@ export default function App() {
   const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null);
   const [updateDismissed, setUpdateDismissed] = useState(false);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [updating, setUpdating] = useState(false);
   const autoCheckedRef = useRef(false);
   const toastTimer = useRef<number | null>(null);
 
@@ -89,6 +90,7 @@ export default function App() {
     last_heartbeat_at: null,
     last_probe: null,
     last_error: null,
+    reconnect_count: 0,
   });
   const [cfg, setCfg] = useState<UiConfig>({
     username: "",
@@ -301,6 +303,30 @@ export default function App() {
     }
   }
 
+  async function handleApplyUpdate() {
+    if (!updateInfo?.download_url || updating) return;
+    setUpdating(true);
+    setErrorMsg(null);
+    showToast("正在下载并校验新版本...");
+    try {
+      await invoke("download_and_apply_update", {
+        url: updateInfo.download_url,
+        expectedSha256: updateInfo.sha256 ?? null,
+        latestVersion: updateInfo.latest_version,
+      });
+    } catch (e) {
+      setErrorMsg(String(e));
+      setUpdating(false);
+    }
+  }
+
+  function handleCredentialKeyDown(e: React.KeyboardEvent<HTMLInputElement>) {
+    if (e.key === "Enter" && !isBusy && !isConnectedOrRetrying) {
+      e.preventDefault();
+      handlePrimaryAction();
+    }
+  }
+
   const ipv4Display = snap.client_ip ?? activeAdapter?.ipv4 ?? "-";
   const macDisplay = snap.mac ?? activeAdapter?.mac ?? "-";
   const probeBadge = snap.last_probe ? probeBadgeInfo(snap.last_probe.kind) : null;
@@ -322,7 +348,11 @@ export default function App() {
           </div>
           <div className="uptime">
             {snap.state === "ONLINE"
-              ? `在线时长 ${formatDuration(snap.online_seconds)}`
+              ? `在线时长 ${formatDuration(snap.online_seconds)}${
+                  snap.reconnect_count > 0
+                    ? ` · 自动重连 ${snap.reconnect_count} 次`
+                    : ""
+                }`
               : "普通用户权限运行 · 无需管理员"}
           </div>
         </div>
@@ -354,15 +384,35 @@ export default function App() {
             </span>
           </div>
           <div className="update-banner-actions">
-            <button
-              className="btn btn-primary btn-sm"
-              onClick={handleOpenUpdateUrl}
-            >
-              前往下载
-            </button>
+            {updateInfo.download_url.toLowerCase().endsWith(".exe") ? (
+              <>
+                <button
+                  className="btn btn-primary btn-sm"
+                  disabled={updating}
+                  onClick={handleApplyUpdate}
+                >
+                  {updating ? "更新中..." : "立即更新"}
+                </button>
+                <button
+                  className="btn btn-ghost btn-sm"
+                  disabled={updating}
+                  onClick={handleOpenUpdateUrl}
+                >
+                  浏览器
+                </button>
+              </>
+            ) : (
+              <button
+                className="btn btn-primary btn-sm"
+                onClick={handleOpenUpdateUrl}
+              >
+                前往下载
+              </button>
+            )}
             <button
               className="update-close"
               title="忽略本次提示"
+              disabled={updating}
               onClick={() => setUpdateDismissed(true)}
             >
               ×
@@ -492,6 +542,7 @@ export default function App() {
               placeholder="输入校园网账号"
               value={cfg.username}
               onChange={(e) => setCfg({ ...cfg, username: e.target.value })}
+              onKeyDown={handleCredentialKeyDown}
             />
           </div>
           <div className="field">
@@ -502,6 +553,7 @@ export default function App() {
                 placeholder="输入校园网密码"
                 value={cfg.password}
                 onChange={(e) => setCfg({ ...cfg, password: e.target.value })}
+                onKeyDown={handleCredentialKeyDown}
               />
               <button
                 type="button"
@@ -709,7 +761,7 @@ export default function App() {
       )}
 
       <div className="footer">
-        <span>Dr.Lite v1.6.1</span>
+        <span>Dr.Lite v1.7.0</span>
         <span>by QueYuuuu</span>
       </div>
 

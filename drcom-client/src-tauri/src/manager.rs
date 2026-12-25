@@ -36,6 +36,8 @@ pub struct ClientSnapshot {
     pub last_heartbeat_at: Option<String>,
     pub last_probe: Option<ProbeResult>,
     pub last_error: Option<String>,
+    #[serde(default)]
+    pub reconnect_count: u32,
 }
 
 impl Default for ClientSnapshot {
@@ -53,6 +55,7 @@ impl Default for ClientSnapshot {
             last_heartbeat_at: None,
             last_probe: None,
             last_error: None,
+            reconnect_count: 0,
         }
     }
 }
@@ -152,6 +155,8 @@ impl ConnectionManager {
             reconnect_attempt: 0,
             next_reconnect_at: None,
             last_wall_clock: SystemTime::now(),
+            total_reconnects: 0,
+            is_reconnecting_login: false,
         };
 
         tokio::spawn(actor.run(cmd_rx));
@@ -197,6 +202,8 @@ struct ManagerActor<P, N, S> {
     reconnect_attempt: u32,
     next_reconnect_at: Option<Instant>,
     last_wall_clock: SystemTime,
+    total_reconnects: u32,
+    is_reconnecting_login: bool,
 }
 
 impl<P: AuthProvider, N: NetChecker, S: EventSink> ManagerActor<P, N, S> {
@@ -204,6 +211,9 @@ impl<P: AuthProvider, N: NetChecker, S: EventSink> ManagerActor<P, N, S> {
         let mut keepalive_interval = tokio::time::interval(self.probe_policy.keepalive_interval);
         let mut probe_interval = tokio::time::interval(Duration::from_secs(30));
         let mut ui_interval = tokio::time::interval(Duration::from_secs(1));
+        keepalive_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        probe_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        ui_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
         loop {
             tokio::select! {
@@ -239,6 +249,7 @@ impl<P: AuthProvider, N: NetChecker, S: EventSink> ManagerActor<P, N, S> {
                 self.active_creds = Some(creds.clone());
                 self.consecutive_keepalive_failures = 0;
                 self.reconnect_attempt = 0;
+                self.is_reconnecting_login = false;
                 self.next_reconnect_at = None;
                 let is_wireless = creds.auth_mode == AuthMode::Wireless;
                 self.update_snapshot(|s| {
@@ -469,6 +480,12 @@ impl<P: AuthProvider, N: NetChecker, S: EventSink> ManagerActor<P, N, S> {
                 }
 
                 if online {
+                    let was_reconnect = self.is_reconnecting_login;
+                    self.is_reconnecting_login = false;
+                    if was_reconnect {
+                        self.total_reconnects = self.total_reconnects.saturating_add(1);
+                    }
+                    let rc = self.total_reconnects;
                     self.online_since = Some(Instant::now());
                     self.consecutive_probe_failures = 0;
                     self.consecutive_keepalive_failures = 0;
@@ -478,6 +495,7 @@ impl<P: AuthProvider, N: NetChecker, S: EventSink> ManagerActor<P, N, S> {
                         s.state = ConnectionState::Online;
                         s.status_text = "已在线".to_string();
                         s.last_probe = last_probe;
+                        s.reconnect_count = rc;
                         if !is_wireless {
                             s.last_heartbeat_at = Some(Local::now().format("%H:%M:%S").to_string());
                         }
@@ -614,6 +632,15 @@ impl<P: AuthProvider, N: NetChecker, S: EventSink> ManagerActor<P, N, S> {
 
         if ok {
             self.consecutive_probe_failures = 0;
+        } else if probe.kind == ProbeKind::Portal && self.auto_reconnect {
+            self.log("检测到校园网门户拦截 (Portal)，立即触发自动重连...")
+                .await;
+            if self.last_auth_mode != Some(AuthMode::Wireless) {
+                let _ = self.provider.lock().await.logout().await;
+            }
+            self.consecutive_probe_failures = 0;
+            self.reconnect_attempt = 0;
+            self.schedule_reconnect("检测到门户拦截").await;
         } else {
             self.consecutive_probe_failures += 1;
             self.log(&format!(
@@ -749,6 +776,7 @@ impl<P: AuthProvider, N: NetChecker, S: EventSink> ManagerActor<P, N, S> {
                         }
                     }
 
+                    self.is_reconnecting_login = true;
                     self.perform_login(&creds).await;
                 }
             }
@@ -784,7 +812,8 @@ impl<P: AuthProvider, N: NetChecker, S: EventSink> ManagerActor<P, N, S> {
     }
 
     async fn log(&self, msg: &str) {
-        let line = format!("[{}] {}", Local::now().format("%H:%M:%S"), msg);
+        let now = Local::now();
+        let line = format!("[{}] {}", now.format("%H:%M:%S"), msg);
         {
             let mut guard = self.logs.write().await;
             if guard.len() >= 300 {
@@ -801,8 +830,9 @@ impl<P: AuthProvider, N: NetChecker, S: EventSink> ManagerActor<P, N, S> {
                     let _ = fs::write(path, b"");
                 }
             }
+            let file_line = format!("[{}] {}", now.format("%Y-%m-%d %H:%M:%S"), msg);
             if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path) {
-                let _ = writeln!(f, "{line}");
+                let _ = writeln!(f, "{file_line}");
             }
         }
         self.sink.on_log(&line);
@@ -1556,5 +1586,69 @@ mod tests {
         let snap2 = mgr.get_snapshot().await;
         assert_eq!(snap2.state, ConnectionState::Disconnected);
         assert!(snap2.active_mode.is_none());
+    }
+
+    #[tokio::test]
+    async fn portal_probe_triggers_immediate_reconnect_without_waiting_two_strikes() {
+        let online = Arc::new(AtomicBool::new(true));
+        let login_calls = Arc::new(AtomicUsize::new(0));
+        let keepalive_calls = Arc::new(AtomicUsize::new(0));
+        let logout_calls = Arc::new(AtomicUsize::new(0));
+        let net = MockNetChecker::new(online.clone(), "10.6.25.21");
+        let snapshot = Arc::new(RwLock::new(ClientSnapshot::default()));
+        let logs = Arc::new(RwLock::new(VecDeque::with_capacity(300)));
+        let mut actor = ManagerActor {
+            provider: Mutex::new(MockProvider {
+                port_busy: Arc::new(AtomicBool::new(false)),
+                login_calls: login_calls.clone(),
+                keepalive_calls,
+                logout_calls: logout_calls.clone(),
+            }),
+            net_checker: net,
+            sink: NoopSink,
+            snapshot: snapshot.clone(),
+            logs: logs.clone(),
+            log_file: None,
+            probe_policy: ProbePolicy {
+                max_attempts: 1,
+                interval: Duration::from_millis(5),
+                initial_keepalive_delay: Duration::from_millis(5),
+                ..ProbePolicy::default()
+            },
+            active_creds: None,
+            last_auth_mode: None,
+            selected_adapter: None,
+            auto_reconnect: true,
+            online_since: None,
+            consecutive_probe_failures: 0,
+            consecutive_keepalive_failures: 0,
+            reconnect_attempt: 0,
+            next_reconnect_at: None,
+            last_wall_clock: SystemTime::now(),
+            total_reconnects: 0,
+            is_reconnecting_login: false,
+        };
+
+        actor
+            .handle_cmd(ManagerCmd::Login {
+                creds: dummy_creds(),
+                auto_reconnect: true,
+                adapter_name: "以太网".to_string(),
+                selected_adapter: None,
+            })
+            .await;
+        assert_eq!(snapshot.read().await.state, ConnectionState::Online);
+        assert_eq!(login_calls.load(Ordering::SeqCst), 1);
+
+        // Switch mock probe to return Portal (redirect), single on_probe_tick must trigger Reconnecting immediately
+        online.store(false, Ordering::SeqCst);
+        actor.on_probe_tick().await;
+        assert_eq!(snapshot.read().await.state, ConnectionState::Reconnecting);
+        assert_eq!(logout_calls.load(Ordering::SeqCst), 1);
+        assert!(logs
+            .read()
+            .await
+            .iter()
+            .any(|l| l.contains("检测到校园网门户拦截 (Portal)")));
     }
 }

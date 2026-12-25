@@ -1,6 +1,7 @@
 {
-  "version": "1.6.1",
-  "download_url": "http://47.94.128.62/drlite/DrLite-v1.6.1.exe",
-  "github_url": "https://github.com/QueYuxxxx/Dr.Lite/releases/tag/v1.6.1",
-  "notes": "修复 CI 测试临时目录、无线门户容错、模式切换状态同步、双网卡概览匹配与诊断报告字段"
+    "download_url":  "http://47.94.128.62/drlite/DrLite-v1.7.0.exe",
+    "sha256":  "18c6f350a664825a6497e9bb05f1e7b82f3429f698ad0407a9f5e62c6e5a4d85",
+    "github_url":  "https://github.com/QueYuxxxx/Dr.Lite/releases/tag/v1.7.0",
+    "version":  "1.7.0",
+    "notes":  "应用内一键自更新(SHA256校验)、Portal秒级重连、休眠定时器防积压、日志文件日期、回车登录与重连计数"
 }

@@ -32,12 +32,18 @@ pub fn update_tray_state(
     state: &ConnectionState,
     status_text: &str,
     active_mode: Option<&str>,
+    reconnect_count: u32,
 ) {
     if let Some(tray) = app.tray_by_id("main-tray") {
         if let Some(img) = tray_image_for_state(state) {
             let _ = tray.set_icon(Some(img));
         }
-        let _ = tray.set_tooltip(Some(format!("Dr.Lite · {status_text}")));
+        let tip = if reconnect_count > 0 {
+            format!("Dr.Lite · {status_text}（已重连 {reconnect_count} 次）")
+        } else {
+            format!("Dr.Lite · {status_text}")
+        };
+        let _ = tray.set_tooltip(Some(tip));
     }
     if let Some(tray_state) = app.try_state::<TrayState>() {
         let label = if *state == ConnectionState::Disconnected {

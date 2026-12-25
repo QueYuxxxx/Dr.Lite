@@ -30,6 +30,7 @@ export interface ClientSnapshot {
   last_heartbeat_at: string | null;
   last_probe: ProbeResult | null;
   last_error: string | null;
+  reconnect_count: number;
 }
 
 export interface UiConfig {
@@ -62,4 +63,5 @@ export interface UpdateInfo {
   download_url: string;
   release_notes: string;
   source: string;
+  sha256?: string | null;
 }

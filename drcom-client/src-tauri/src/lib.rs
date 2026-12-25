@@ -32,13 +32,17 @@ struct AppState {
 
 struct TauriSink {
     app: AppHandle,
-    last_tray_key: std::sync::Mutex<Option<(ConnectionState, Option<String>)>>,
+    last_tray_key: std::sync::Mutex<Option<(ConnectionState, Option<String>, u32)>>,
 }
 
 impl EventSink for TauriSink {
     fn on_snapshot(&self, snapshot: &ClientSnapshot) {
         let _ = self.app.emit("state-changed", snapshot);
-        let next_key = (snapshot.state.clone(), snapshot.active_mode.clone());
+        let next_key = (
+            snapshot.state.clone(),
+            snapshot.active_mode.clone(),
+            snapshot.reconnect_count,
+        );
         let mut guard = self.last_tray_key.lock().unwrap();
         if guard.as_ref() != Some(&next_key) {
             *guard = Some(next_key);
@@ -47,6 +51,7 @@ impl EventSink for TauriSink {
                 &snapshot.state,
                 &snapshot.status_text,
                 snapshot.active_mode.as_deref(),
+                snapshot.reconnect_count,
             );
         }
     }
@@ -232,6 +237,26 @@ fn open_external_url(url: String) -> Result<(), String> {
     updater::open_allowed_url(&url)
 }
 
+#[tauri::command]
+async fn download_and_apply_update(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    url: String,
+    expected_sha256: Option<String>,
+    latest_version: String,
+) -> Result<String, String> {
+    let new_exe =
+        updater::download_update_binary(&url, expected_sha256.as_deref(), &latest_version).await?;
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    if state.manager.send(ManagerCmd::Shutdown(tx)).await.is_ok() {
+        let _ = tokio::time::timeout(std::time::Duration::from_millis(500), rx).await;
+    }
+    updater::launch_updated_binary(&new_exe)?;
+    let path_str = new_exe.display().to_string();
+    app.exit(0);
+    Ok(path_str)
+}
+
 pub async fn trigger_login_from_saved_config(app: AppHandle) {
     let Some(st) = app.try_state::<AppState>() else {
         return;
@@ -304,9 +329,11 @@ pub async fn trigger_login_from_saved_config(app: AppHandle) {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let Some(_instance_guard) =
-        single_instance::SingleInstanceGuard::acquire("Local\\DrLiteSingleInstanceMutex")
-    else {
+    let after_update = std::env::args().any(|a| a == "--after-update");
+    let Some(_instance_guard) = single_instance::SingleInstanceGuard::acquire_with_retry(
+        "Local\\DrLiteSingleInstanceMutex",
+        if after_update { 5000 } else { 0 },
+    ) else {
         return;
     };
 
@@ -477,6 +504,7 @@ pub fn run() {
             export_diagnostics,
             check_update,
             open_external_url,
+            download_and_apply_update,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

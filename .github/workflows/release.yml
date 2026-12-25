@@ -43,15 +43,44 @@ jobs:
         working-directory: drcom-client
         run: npx tauri build --no-bundle
 
-      - name: Prepare release asset
+      - name: Prepare release asset and version manifest
         shell: pwsh
         run: |
-          $tag = if ("${{ github.ref_name }}" -match '^v') { "${{ github.ref_name }}" } else { "v1.6.0" }
-          Copy-Item "drcom-client/src-tauri/target/release/DrLite.exe" "DrLite-$tag.exe" -Force
+          $tag = if ("${{ github.ref_name }}" -match '^v') { "${{ github.ref_name }}" } else { "v1.7.0" }
+          $ver = $tag.TrimStart('v')
+          $exe = "DrLite-$tag.exe"
+          Copy-Item "drcom-client/src-tauri/target/release/DrLite.exe" $exe -Force
+          $hash = (Get-FileHash -Path $exe -Algorithm SHA256).Hash.ToLower()
+          $manifest = @{
+            version = $ver
+            download_url = "http://47.94.128.62/drlite/$exe"
+            github_url = "https://github.com/QueYuxxxx/Dr.Lite/releases/tag/$tag"
+            sha256 = $hash
+            notes = "Dr.Lite $tag"
+          } | ConvertTo-Json
+          [System.IO.File]::WriteAllText((Join-Path $PWD "version.json"), $manifest, (New-Object System.Text.UTF8Encoding($false)))
 
       - name: Publish GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          files: DrLite-*.exe
+          files: |
+            DrLite-*.exe
+            version.json
           generate_release_notes: true
+
+      - name: Sync release to Aliyun server
+        if: ${{ startsWith(github.ref, 'refs/tags/v') && secrets.ALIYUN_SSH_KEY != '' }}
+        shell: pwsh
+        env:
+          ALIYUN_SSH_KEY: ${{ secrets.ALIYUN_SSH_KEY }}
+          ALIYUN_HOST: ${{ secrets.ALIYUN_HOST || '47.94.128.62' }}
+          ALIYUN_USER: ${{ secrets.ALIYUN_USER || 'root' }}
+        run: |
+          $sshDir = Join-Path $HOME ".ssh"
+          New-Item -ItemType Directory -Force -Path $sshDir | Out-Null
+          $keyPath = Join-Path $sshDir "aliyun_deploy"
+          [System.IO.File]::WriteAllText($keyPath, $env:ALIYUN_SSH_KEY + "`n", (New-Object System.Text.UTF8Encoding($false)))
+          $tag = "${{ github.ref_name }}"
+          scp -o StrictHostKeyChecking=accept-new -i $keyPath "DrLite-$tag.exe" "version.json" "$($env:ALIYUN_USER)@$($env:ALIYUN_HOST):/var/www/drlite/"
+          Remove-Item $keyPath -Force -ErrorAction SilentlyContinue

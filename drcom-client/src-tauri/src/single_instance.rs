@@ -21,20 +21,31 @@ pub struct SingleInstanceGuard {
 
 impl SingleInstanceGuard {
     pub fn acquire(mutex_name: &str) -> Option<Self> {
+        Self::acquire_with_retry(mutex_name, 0)
+    }
+
+    pub fn acquire_with_retry(mutex_name: &str, max_wait_ms: u64) -> Option<Self> {
         let wide_name = to_wide(mutex_name);
-        let handle = unsafe { CreateMutexW(std::ptr::null(), 0, wide_name.as_ptr()) };
-        if handle.is_null() {
-            return Some(Self {
-                handle: std::ptr::null_mut(),
-            });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(max_wait_ms);
+        loop {
+            let handle = unsafe { CreateMutexW(std::ptr::null(), 0, wide_name.as_ptr()) };
+            if handle.is_null() {
+                return Some(Self {
+                    handle: std::ptr::null_mut(),
+                });
+            }
+            let last_err = unsafe { GetLastError() };
+            if last_err == ERROR_ALREADY_EXISTS {
+                unsafe { CloseHandle(handle) };
+                if std::time::Instant::now() < deadline {
+                    std::thread::sleep(std::time::Duration::from_millis(200));
+                    continue;
+                }
+                wake_existing_window("Dr.Lite");
+                return None;
+            }
+            return Some(Self { handle });
         }
-        let last_err = unsafe { GetLastError() };
-        if last_err == ERROR_ALREADY_EXISTS {
-            unsafe { CloseHandle(handle) };
-            wake_existing_window("Dr.Lite");
-            return None;
-        }
-        Some(Self { handle })
     }
 }
 
