@@ -65,3 +65,15 @@ export interface UpdateInfo {
   source: string;
   sha256?: string | null;
 }
+
+export interface CheckupItem {
+  key: string;
+  label: string;
+  status: "ok" | "warn" | "err";
+  value: string;
+}
+
+export interface NetworkCheckup {
+  summary: string;
+  items: CheckupItem[];
+}

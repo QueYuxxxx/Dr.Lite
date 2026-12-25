@@ -4,6 +4,7 @@ import { listen } from "@tauri-apps/api/event";
 import type {
   ClientSnapshot,
   NetworkAdapterInfo,
+  NetworkCheckup,
   ProbeKind,
   UiConfig,
   UpdateInfo,
@@ -74,6 +75,8 @@ export default function App() {
   const [updateDismissed, setUpdateDismissed] = useState(false);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [updating, setUpdating] = useState(false);
+  const [checkup, setCheckup] = useState<NetworkCheckup | null>(null);
+  const [checkingNet, setCheckingNet] = useState(false);
   const autoCheckedRef = useRef(false);
   const toastTimer = useRef<number | null>(null);
 
@@ -252,6 +255,20 @@ export default function App() {
       showToast(`已导出诊断报告：${path.split("\\").pop() ?? path}`);
     } catch (e) {
       setErrorMsg(String(e));
+    }
+  }
+
+  async function handleNetworkCheckup() {
+    if (checkingNet) return;
+    setCheckingNet(true);
+    setErrorMsg(null);
+    try {
+      const res = await invoke<NetworkCheckup>("run_network_checkup");
+      setCheckup(res);
+    } catch (e) {
+      setErrorMsg(String(e));
+    } finally {
+      setCheckingNet(false);
     }
   }
 
@@ -726,6 +743,13 @@ export default function App() {
             <div style={{ display: "flex", gap: 6 }}>
               <button
                 className="btn btn-ghost"
+                disabled={checkingNet}
+                onClick={handleNetworkCheckup}
+              >
+                {checkingNet ? "体检中..." : "网络体检"}
+              </button>
+              <button
+                className="btn btn-ghost"
                 onClick={() => handleCopy("日志", logs.join("\n"))}
               >
                 复制
@@ -744,6 +768,29 @@ export default function App() {
               </button>
             </div>
           </div>
+          {checkup && (
+            <div className="checkup-card">
+              <div className="checkup-head">
+                <span>{checkup.summary}</span>
+                <button
+                  className="update-close"
+                  title="关闭体检结果"
+                  onClick={() => setCheckup(null)}
+                >
+                  ×
+                </button>
+              </div>
+              <div className="checkup-grid">
+                {checkup.items.map((item) => (
+                  <div key={item.key} className="checkup-item">
+                    <span className={`checkup-dot ${item.status}`} />
+                    <span className="checkup-label">{item.label}</span>
+                    <span className="checkup-value">{item.value}</span>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
           <div className="log-box" ref={logRef}>
             {logs.length === 0 ? (
               <div className="log-line info">
@@ -761,7 +808,7 @@ export default function App() {
       )}
 
       <div className="footer">
-        <span>Dr.Lite v1.7.0</span>
+        <span>Dr.Lite v1.7.1</span>
         <span>by QueYuuuu</span>
       </div>
 

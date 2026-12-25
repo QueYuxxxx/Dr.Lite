@@ -599,3 +599,58 @@ input[type="password"]::-ms-clear {
 .settings-actions .btn-primary {
   flex: 1;
 }
+
+.checkup-card {
+  background: var(--surface-alt);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 11.5px;
+}
+
+.checkup-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.checkup-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 4px 10px;
+}
+
+.checkup-item {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+
+.checkup-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+.checkup-dot.ok { background: var(--success); }
+.checkup-dot.warn { background: var(--warn); }
+.checkup-dot.err { background: var(--danger); }
+
+.checkup-label {
+  color: var(--muted);
+  flex-shrink: 0;
+}
+
+.checkup-value {
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}

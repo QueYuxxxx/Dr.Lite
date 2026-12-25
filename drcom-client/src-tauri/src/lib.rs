@@ -228,6 +228,23 @@ async fn export_diagnostics(state: State<'_, AppState>) -> Result<String, String
 }
 
 #[tauri::command]
+async fn run_network_checkup(state: State<'_, AppState>) -> Result<diag::NetworkCheckup, String> {
+    let server_ip = state.manager.get_snapshot().await.server_ip;
+    let res = diag::run_network_checkup(&server_ip).await;
+    let detail = res
+        .items
+        .iter()
+        .map(|i| format!("{}={}", i.label, i.value))
+        .collect::<Vec<_>>()
+        .join(" | ");
+    let _ = state
+        .manager
+        .send(ManagerCmd::Log(format!("校园网体检：{}（{detail}）", res.summary)))
+        .await;
+    Ok(res)
+}
+
+#[tauri::command]
 async fn check_update() -> Result<updater::UpdateInfo, String> {
     updater::check_for_updates(env!("CARGO_PKG_VERSION")).await
 }
@@ -502,6 +519,7 @@ pub fn run() {
             get_autostart,
             set_autostart,
             export_diagnostics,
+            run_network_checkup,
             check_update,
             open_external_url,
             download_and_apply_update,

@@ -1,7 +1,7 @@
 {
-    "download_url":  "http://47.94.128.62/drlite/DrLite-v1.7.0.exe",
-    "sha256":  "18c6f350a664825a6497e9bb05f1e7b82f3429f698ad0407a9f5e62c6e5a4d85",
-    "github_url":  "https://github.com/QueYuxxxx/Dr.Lite/releases/tag/v1.7.0",
-    "version":  "1.7.0",
-    "notes":  "应用内一键自更新(SHA256校验)、Portal秒级重连、休眠定时器防积压、日志文件日期、回车登录与重连计数"
+    "download_url":  "http://47.94.128.62/drlite/DrLite-v1.7.1.exe",
+    "sha256":  "7e59906568d0b7331a2897a3e291ce0ba25bef1539bd18e88523badf07466faf",
+    "github_url":  "https://github.com/QueYuxxxx/Dr.Lite/releases/tag/v1.7.1",
+    "version":  "1.7.1",
+    "notes":  "在「日志与诊断」页新增按需触发的轻量校园网体检（AC / DNS / 外网延迟抖动 / IPv6），不改系统设置、无需管理员权限"
 }
