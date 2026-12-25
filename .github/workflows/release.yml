@@ -70,13 +70,17 @@ jobs:
           generate_release_notes: true
 
       - name: Sync release to Aliyun server
-        if: ${{ startsWith(github.ref, 'refs/tags/v') && secrets.ALIYUN_SSH_KEY != '' }}
+        if: startsWith(github.ref, 'refs/tags/v')
         shell: pwsh
         env:
           ALIYUN_SSH_KEY: ${{ secrets.ALIYUN_SSH_KEY }}
           ALIYUN_HOST: ${{ secrets.ALIYUN_HOST || '47.94.128.62' }}
           ALIYUN_USER: ${{ secrets.ALIYUN_USER || 'root' }}
         run: |
+          if ([string]::IsNullOrWhiteSpace($env:ALIYUN_SSH_KEY)) {
+            Write-Host "ALIYUN_SSH_KEY secret not set; skipping Aliyun sync."
+            exit 0
+          }
           $sshDir = Join-Path $HOME ".ssh"
           New-Item -ItemType Directory -Force -Path $sshDir | Out-Null
           $keyPath = Join-Path $sshDir "aliyun_deploy"
