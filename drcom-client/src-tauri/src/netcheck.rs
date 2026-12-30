@@ -42,6 +42,8 @@ pub struct NetworkAdapterInfo {
     pub mac_bytes: [u8; 6],
     pub is_ethernet: bool,
     pub is_wifi: bool,
+    #[serde(default)]
+    pub is_virtual: bool,
 }
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -256,6 +258,7 @@ pub fn list_active_adapters() -> Vec<NetworkAdapterInfo> {
             if ipv4.is_some() || ipv6.is_some() {
                 let is_ethernet = a.IfType == 6; // IF_TYPE_ETHERNET_CSMACD
                 let is_wifi = a.IfType == 71; // IF_TYPE_IEEE80211
+                let is_virtual = is_virtual_adapter(&name, &description, ipv4.as_deref());
                 let if_index = unsafe { a.Anonymous1.Anonymous.IfIndex };
                 out.push(NetworkAdapterInfo {
                     name,
@@ -268,15 +271,73 @@ pub fn list_active_adapters() -> Vec<NetworkAdapterInfo> {
                     mac_bytes,
                     is_ethernet,
                     is_wifi,
+                    is_virtual,
                 });
             }
         }
         ptr = a.Next;
     }
 
-    // Sort ethernet first, then Wi-Fi, then others
-    out.sort_by_key(|a| (!a.is_ethernet, !a.is_wifi, a.name.clone()));
+    // Sort physical adapters first (ethernet then Wi-Fi), virtual/VPN/tethering adapters last
+    out.sort_by_key(|a| (a.is_virtual, !a.is_ethernet, !a.is_wifi, a.name.clone()));
     out
+}
+
+/// Detect VPN, tunnel, VM, Bluetooth, or USB-tethering (Remote NDIS) adapters
+/// that Windows often reports as `IF_TYPE_ETHERNET_CSMACD` (IfType = 6).
+pub fn is_virtual_adapter(name: &str, description: &str, ipv4: Option<&str>) -> bool {
+    const KEYWORDS: &[&str] = &[
+        "radmin",
+        "tap-windows",
+        "tap-win",
+        "wintun",
+        "wireguard",
+        "zerotier",
+        "tailscale",
+        "openvpn",
+        "clash",
+        "mihomo",
+        "meta tunnel",
+        "sing-box",
+        "tunnel",
+        "vpn",
+        "vmware",
+        "virtualbox",
+        "vbox",
+        "hyper-v",
+        "vethernet",
+        "virtual",
+        "remote ndis",
+        "rndis",
+        "bluetooth",
+        "蓝牙",
+        "npcap",
+        "loopback",
+        "teredo",
+        "isatap",
+        "6to4",
+        "sangfor",
+        "easyconnect",
+        "hamachi",
+    ];
+    let name_low = name.to_lowercase();
+    let desc_low = description.to_lowercase();
+    if KEYWORDS
+        .iter()
+        .any(|kw| name_low.contains(kw) || desc_low.contains(kw))
+    {
+        return true;
+    }
+    if let Some(ip_str) = ipv4 {
+        if let Ok(ip) = ip_str.parse::<Ipv4Addr>() {
+            let octets = ip.octets();
+            // 198.18.0.0/15 is commonly used by Clash/Meta TUN Fake-IP
+            if octets[0] == 198 && (octets[1] == 18 || octets[1] == 19) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn extract_meta_refresh(html: &str) -> Option<String> {
@@ -308,5 +369,60 @@ fn pwstr_to_string(ptr: *const u16) -> String {
             len += 1;
         }
         String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_virtual_vpn_and_tethering_adapters() {
+        assert!(!is_virtual_adapter(
+            "以太网",
+            "Realtek PCIe GbE Family Controller",
+            Some("10.6.25.45")
+        ));
+        assert!(!is_virtual_adapter(
+            "WLAN",
+            "Intel(R) Wi-Fi 6 AX201",
+            Some("10.10.1.23")
+        ));
+
+        assert!(is_virtual_adapter(
+            "Radmin VPN",
+            "Famatech Radmin VPN Ethernet Adapter",
+            Some("26.156.160.130")
+        ));
+        assert!(is_virtual_adapter(
+            "Meta",
+            "Meta Tunnel",
+            Some("198.18.0.1")
+        ));
+        assert!(is_virtual_adapter(
+            "以太网 3",
+            "Remote NDIS based Internet Sharing Device",
+            Some("192.168.42.10")
+        ));
+        assert!(is_virtual_adapter(
+            "VMware Network Adapter VMnet8",
+            "VMware Virtual Ethernet Adapter",
+            Some("192.168.100.1")
+        ));
+        assert!(is_virtual_adapter(
+            "vEthernet (Default Switch)",
+            "Hyper-V Virtual Ethernet Adapter",
+            Some("172.22.144.1")
+        ));
+        assert!(is_virtual_adapter(
+            "Tailscale",
+            "Tailscale Tunnel",
+            Some("100.64.0.5")
+        ));
+        assert!(is_virtual_adapter(
+            "Custom Adapter",
+            "Generic NIC",
+            Some("198.19.0.1")
+        ));
     }
 }

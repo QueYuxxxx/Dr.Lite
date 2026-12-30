@@ -216,14 +216,18 @@ fn set_autostart(enable: bool) -> Result<(), String> {
 async fn export_diagnostics(state: State<'_, AppState>) -> Result<String, String> {
     let snap = state.manager.get_snapshot().await;
     let logs = state.manager.get_logs().await;
-    let path = diag::export_diagnostic_report(
-        env!("CARGO_PKG_VERSION"),
-        &snap.status_text,
-        snap.active_mode.as_deref(),
-        &snap.server_ip,
-        snap.last_probe.as_ref(),
-        &logs,
-    )?;
+    let path = tokio::task::spawn_blocking(move || {
+        diag::export_diagnostic_report(
+            env!("CARGO_PKG_VERSION"),
+            &snap.status_text,
+            snap.active_mode.as_deref(),
+            &snap.server_ip,
+            snap.last_probe.as_ref(),
+            &logs,
+        )
+    })
+    .await
+    .map_err(|e| format!("导出诊断报告任务异常: {e}"))??;
     Ok(path.display().to_string())
 }
 

@@ -257,11 +257,12 @@ pub fn export_diagnostic_report(
     out.push_str("\n--- 活跃网卡信息 ---\n");
     for a in list_active_adapters() {
         out.push_str(&format!(
-            "- {} [{}] ifType={} ifIndex={} MAC={} IPv4={} IPv6={}\n",
+            "- {} [{}] ifType={} ifIndex={} virtual={} MAC={} IPv4={} IPv6={}\n",
             a.name,
             a.description,
             a.if_type,
             a.if_index,
+            a.is_virtual,
             a.mac,
             a.ipv4.as_deref().unwrap_or("-"),
             a.ipv6.as_deref().unwrap_or("-"),

@@ -118,10 +118,11 @@ export default function App() {
       ? adapters.find((a) => a.name === cfg.selected_adapter)
       : undefined) ??
     (cfg.auth_mode === "wireless"
-      ? adapters.find((a) => a.is_wifi && a.ipv4) ??
-        adapters.find((a) => a.is_wifi)
-      : adapters.find((a) => a.is_ethernet && a.ipv4) ??
-        adapters.find((a) => a.is_ethernet)) ??
+      ? adapters.find((a) => !a.is_virtual && a.is_wifi && a.ipv4) ??
+        adapters.find((a) => !a.is_virtual && a.is_wifi)
+      : adapters.find((a) => !a.is_virtual && a.is_ethernet && a.ipv4) ??
+        adapters.find((a) => !a.is_virtual && a.is_ethernet)) ??
+    adapters.find((a) => !a.is_virtual && a.ipv4) ??
     adapters.find((a) => a.ipv4) ??
     adapters[0];
 
@@ -619,7 +620,7 @@ export default function App() {
               </option>
               {adapters.map((a) => (
                 <option key={a.name} value={a.name}>
-                  {a.name} ({a.ipv4 ?? "无IPv4"} / {a.mac})
+                  {a.name}{a.is_virtual ? " [虚拟]" : ""} ({a.ipv4 ?? "无IPv4"} / {a.mac})
                 </option>
               ))}
             </select>
@@ -808,7 +809,7 @@ export default function App() {
       )}
 
       <div className="footer">
-        <span>Dr.Lite v1.7.1</span>
+        <span>Dr.Lite v1.7.2</span>
         <span>by QueYuuuu</span>
       </div>
 

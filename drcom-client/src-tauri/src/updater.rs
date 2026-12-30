@@ -420,7 +420,10 @@ pub async fn download_update_binary(
     if final_path.exists() {
         let _ = std::fs::remove_file(&final_path);
     }
-    std::fs::rename(&tmp_path, &final_path).map_err(|e| format!("保存新版程序失败: {e}"))?;
+    std::fs::rename(&tmp_path, &final_path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp_path);
+        format!("保存新版程序失败: {e}")
+    })?;
     Ok(final_path)
 }
 

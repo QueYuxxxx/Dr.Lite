@@ -306,25 +306,7 @@ impl<P: AuthProvider, N: NetChecker, S: EventSink> ManagerActor<P, N, S> {
                     } else {
                         match res {
                             Ok(()) => self.log("AC 已确认注销 (0x04)，已释放 UDP/61440").await,
-                            Err(ProtocolError::Rejected { code, message }) => {
-                let msg = format!(
-                    "认证被服务器拒绝 (0x{code:02x}): {message}，已停止自动重连，请检查学号密码或账号状态"
-                );
-                self.log(&msg).await;
-                self.active_creds = None;
-                self.online_since = None;
-                self.next_reconnect_at = None;
-                self.reconnect_attempt = 0;
-                self.consecutive_keepalive_failures = 0;
-                self.update_snapshot(|s| {
-                    s.state = ConnectionState::Disconnected;
-                    s.status_text = "认证被拒绝".to_string();
-                    s.last_error = Some(format!("服务器拒绝认证: {message}"));
-                    s.online_seconds = 0;
-                })
-                .await;
-            }
-            Err(e) => {
+                            Err(e) => {
                                 self.log(&format!("注销未获 AC 确认 ({e})，已释放本地 UDP/61440"))
                                     .await;
                             }
@@ -420,24 +402,26 @@ impl<P: AuthProvider, N: NetChecker, S: EventSink> ManagerActor<P, N, S> {
                             .await;
                         }
                         Err(ProtocolError::Rejected { code, message }) => {
-                let msg = format!(
-                    "认证被服务器拒绝 (0x{code:02x}): {message}，已停止自动重连，请检查学号密码或账号状态"
-                );
-                self.log(&msg).await;
-                self.active_creds = None;
-                self.online_since = None;
-                self.next_reconnect_at = None;
-                self.reconnect_attempt = 0;
-                self.consecutive_keepalive_failures = 0;
-                self.update_snapshot(|s| {
-                    s.state = ConnectionState::Disconnected;
-                    s.status_text = "认证被拒绝".to_string();
-                    s.last_error = Some(format!("服务器拒绝认证: {message}"));
-                    s.online_seconds = 0;
-                })
-                .await;
-            }
-            Err(e) => {
+                            let msg = format!(
+                                "认证被服务器拒绝 (0x{code:02x}): {message}，已停止自动重连，请检查学号密码或账号状态"
+                            );
+                            self.log(&msg).await;
+                            self.active_creds = None;
+                            self.online_since = None;
+                            self.next_reconnect_at = None;
+                            self.reconnect_attempt = 0;
+                            self.consecutive_keepalive_failures = 0;
+                            self.update_snapshot(|s| {
+                                s.state = ConnectionState::Disconnected;
+                                s.status_text = "认证被拒绝".to_string();
+                                s.active_mode = None;
+                                s.last_error = Some(format!("服务器拒绝认证: {message}"));
+                                s.online_seconds = 0;
+                            })
+                            .await;
+                            return;
+                        }
+                        Err(e) => {
                             self.log(&format!("登录后首轮保活异常: {e}")).await;
                         }
                     }
@@ -511,11 +495,22 @@ impl<P: AuthProvider, N: NetChecker, S: EventSink> ManagerActor<P, N, S> {
                     } else {
                         self.log(&format!("AC 返回成功但{reason}")).await;
                     }
-                    self.schedule_reconnect(&reason).await;
-                    self.update_snapshot(|s| {
-                        s.last_probe = last_probe;
-                    })
-                    .await;
+                    if self.auto_reconnect {
+                        self.schedule_reconnect(&reason).await;
+                        self.update_snapshot(|s| {
+                            s.last_probe = last_probe;
+                        })
+                        .await;
+                    } else {
+                        self.update_snapshot(|s| {
+                            s.state = ConnectionState::Disconnected;
+                            s.status_text = "外网探测未通过".to_string();
+                            s.online_seconds = 0;
+                            s.last_error = Some(reason);
+                            s.last_probe = last_probe;
+                        })
+                        .await;
+                    }
                 }
             }
             Err(ProtocolError::PortInUse(port)) => {
@@ -852,8 +847,12 @@ pub fn pick_adapter_for_mode<'a>(
         }
     }
     match auth_mode {
-        AuthMode::Wired => adapters.iter().find(|a| a.is_ethernet && a.ipv4.is_some()),
-        AuthMode::Wireless => adapters.iter().find(|a| a.is_wifi && a.ipv4.is_some()),
+        AuthMode::Wired => adapters
+            .iter()
+            .find(|a| !a.is_virtual && a.is_ethernet && a.ipv4.is_some()),
+        AuthMode::Wireless => adapters
+            .iter()
+            .find(|a| !a.is_virtual && a.is_wifi && a.ipv4.is_some()),
     }
 }
 
@@ -978,6 +977,7 @@ mod tests {
                 mac_bytes: [0, 1, 2, 3, 4, 5],
                 is_ethernet: true,
                 is_wifi: false,
+                is_virtual: false,
             }]
         }
 
@@ -1650,5 +1650,142 @@ mod tests {
             .await
             .iter()
             .any(|l| l.contains("检测到校园网门户拦截 (Portal)")));
+    }
+
+    #[test]
+    fn pick_adapter_skips_virtual_and_vpn_unless_explicitly_selected() {
+        let radmin = NetworkAdapterInfo {
+            name: "Radmin VPN".to_string(),
+            description: "Famatech Radmin VPN Ethernet Adapter".to_string(),
+            if_type: 6,
+            if_index: 12,
+            ipv4: Some("26.156.160.130".to_string()),
+            ipv6: None,
+            mac: "02:50:41:00:00:01".to_string(),
+            mac_bytes: [0x02, 0x50, 0x41, 0x00, 0x00, 0x01],
+            is_ethernet: true,
+            is_wifi: false,
+            is_virtual: true,
+        };
+        let physical = NetworkAdapterInfo {
+            name: "以太网".to_string(),
+            description: "Realtek PCIe GbE Family Controller".to_string(),
+            if_type: 6,
+            if_index: 5,
+            ipv4: Some("10.6.25.45".to_string()),
+            ipv6: None,
+            mac: "AA:BB:CC:DD:EE:FF".to_string(),
+            mac_bytes: [0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF],
+            is_ethernet: true,
+            is_wifi: false,
+            is_virtual: false,
+        };
+
+        assert!(pick_adapter_for_mode(&[radmin.clone()], None, AuthMode::Wired).is_none());
+
+        let both = [radmin.clone(), physical.clone()];
+        let auto_picked = pick_adapter_for_mode(&both, None, AuthMode::Wired).unwrap();
+        assert_eq!(auto_picked.name, "以太网");
+
+        let manual_picked =
+            pick_adapter_for_mode(&both, Some("Radmin VPN"), AuthMode::Wired).unwrap();
+        assert_eq!(manual_picked.name, "Radmin VPN");
+    }
+
+    #[tokio::test]
+    async fn probe_failure_does_not_reconnect_when_auto_reconnect_disabled() {
+        let mgr = ConnectionManager::spawn_with_options(
+            MockProvider {
+                port_busy: Arc::new(AtomicBool::new(false)),
+                login_calls: Arc::new(AtomicUsize::new(0)),
+                keepalive_calls: Arc::new(AtomicUsize::new(0)),
+                logout_calls: Arc::new(AtomicUsize::new(0)),
+            },
+            MockNetChecker::new(Arc::new(AtomicBool::new(false)), "10.6.25.21"),
+            NoopSink,
+            None,
+            ProbePolicy {
+                max_attempts: 1,
+                interval: Duration::from_millis(5),
+                initial_keepalive_delay: Duration::from_millis(5),
+                ..ProbePolicy::default()
+            },
+        );
+
+        mgr.send(ManagerCmd::Login {
+            creds: dummy_creds(),
+            auto_reconnect: false,
+            adapter_name: "以太网".to_string(),
+            selected_adapter: None,
+        })
+        .await
+        .unwrap();
+
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let snap = mgr.get_snapshot().await;
+        assert_eq!(snap.state, ConnectionState::Disconnected);
+        assert_eq!(snap.status_text, "外网探测未通过");
+    }
+
+    struct KeepaliveRejectProvider;
+    impl AuthProvider for KeepaliveRejectProvider {
+        fn name(&self) -> &'static str {
+            "KeepaliveRejectMock"
+        }
+        fn login<'a>(
+            &'a mut self,
+            creds: &'a LoginCredentials,
+        ) -> ProtoBoxFuture<'a, Result<LoginSessionInfo, ProtocolError>> {
+            Box::pin(async move {
+                Ok(LoginSessionInfo {
+                    server_ip: creds.server_ip,
+                    client_ip: creds.client_ip,
+                    server_ipv6: None,
+                    mode_label: "Mock".to_string(),
+                })
+            })
+        }
+        fn keepalive_tick<'a>(&'a mut self) -> ProtoBoxFuture<'a, Result<(), ProtocolError>> {
+            Box::pin(async {
+                Err(ProtocolError::Rejected {
+                    code: 0x05,
+                    message: "账号已被踢出".to_string(),
+                })
+            })
+        }
+        fn logout<'a>(&'a mut self) -> ProtoBoxFuture<'a, Result<(), ProtocolError>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    #[tokio::test]
+    async fn initial_keepalive_rejected_stops_login_immediately() {
+        let mgr = ConnectionManager::spawn_with_options(
+            KeepaliveRejectProvider,
+            MockNetChecker::new(Arc::new(AtomicBool::new(true)), "10.6.25.21"),
+            NoopSink,
+            None,
+            ProbePolicy {
+                max_attempts: 2,
+                interval: Duration::from_millis(10),
+                initial_keepalive_delay: Duration::from_millis(5),
+                ..ProbePolicy::default()
+            },
+        );
+
+        mgr.send(ManagerCmd::Login {
+            creds: dummy_creds(),
+            auto_reconnect: true,
+            adapter_name: "以太网".to_string(),
+            selected_adapter: None,
+        })
+        .await
+        .unwrap();
+
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let snap = mgr.get_snapshot().await;
+        assert_eq!(snap.state, ConnectionState::Disconnected);
+        assert_eq!(snap.status_text, "认证被拒绝");
+        assert!(snap.active_mode.is_none());
     }
 }

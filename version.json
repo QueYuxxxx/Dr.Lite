@@ -1,7 +1,7 @@
 {
-    "download_url":  "http://47.94.128.62/drlite/DrLite-v1.7.1.exe",
-    "sha256":  "7e59906568d0b7331a2897a3e291ce0ba25bef1539bd18e88523badf07466faf",
-    "github_url":  "https://github.com/QueYuxxxx/Dr.Lite/releases/tag/v1.7.1",
-    "version":  "1.7.1",
-    "notes":  "在「日志与诊断」页新增按需触发的轻量校园网体检（AC / DNS / 外网延迟抖动 / IPv6），不改系统设置、无需管理员权限"
+    "download_url": "http://47.94.128.62/drlite/DrLite-v1.7.2.exe",
+    "sha256": "bde097c64b09d3c3fc8c91fc47ce7dc8b30809b9febc3c4ef69e73233aee8a2c",
+    "github_url": "https://github.com/QueYuxxxx/Dr.Lite/releases/tag/v1.7.2",
+    "version": "1.7.2",
+    "notes": "自动选网卡过滤 Radmin VPN / Clash TUN / USB 共享等虚拟网卡，并修复注销与首轮保活拒认、关闭自动重连后探测失败等边缘逻辑"
 }

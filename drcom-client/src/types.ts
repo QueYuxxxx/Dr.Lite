@@ -48,12 +48,14 @@ export interface NetworkAdapterInfo {
   name: string;
   description: string;
   if_type: number;
+  if_index?: number;
   ipv4: string | null;
   ipv6: string | null;
   mac: string;
   mac_bytes: number[];
   is_ethernet: boolean;
   is_wifi: boolean;
+  is_virtual?: boolean;
 }
 
 export interface UpdateInfo {
