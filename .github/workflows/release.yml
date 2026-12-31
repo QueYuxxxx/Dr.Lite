@@ -46,19 +46,22 @@ jobs:
       - name: Prepare release asset and version manifest
         shell: pwsh
         run: |
-          $tag = if ("${{ github.ref_name }}" -match '^v') { "${{ github.ref_name }}" } else { "v1.7.0" }
+          $manifestPath = Join-Path $PWD "version.json"
+          $existing = if (Test-Path $manifestPath) { Get-Content $manifestPath -Raw -Encoding UTF8 | ConvertFrom-Json } else { $null }
+          $tag = if ("${{ github.ref_name }}" -match '^v') { "${{ github.ref_name }}" } elseif ($existing -and $existing.version) { "v$($existing.version)" } else { "v1.7.3" }
           $ver = $tag.TrimStart('v')
           $exe = "DrLite-$tag.exe"
           Copy-Item "drcom-client/src-tauri/target/release/DrLite.exe" $exe -Force
           $hash = (Get-FileHash -Path $exe -Algorithm SHA256).Hash.ToLower()
+          $notes = if ($existing -and -not [string]::IsNullOrWhiteSpace($existing.notes)) { $existing.notes } else { "Dr.Lite $tag" }
           $manifest = @{
             version = $ver
             download_url = "http://47.94.128.62/drlite/$exe"
             github_url = "https://github.com/QueYuxxxx/Dr.Lite/releases/tag/$tag"
             sha256 = $hash
-            notes = "Dr.Lite $tag"
+            notes = $notes
           } | ConvertTo-Json
-          [System.IO.File]::WriteAllText((Join-Path $PWD "version.json"), $manifest, (New-Object System.Text.UTF8Encoding($false)))
+          [System.IO.File]::WriteAllText($manifestPath, $manifest, (New-Object System.Text.UTF8Encoding($false)))
 
       - name: Publish GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')

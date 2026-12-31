@@ -77,6 +77,7 @@ export default function App() {
   const [updating, setUpdating] = useState(false);
   const [checkup, setCheckup] = useState<NetworkCheckup | null>(null);
   const [checkingNet, setCheckingNet] = useState(false);
+  const [submitting, setSubmitting] = useState(false);
   const autoCheckedRef = useRef(false);
   const toastTimer = useRef<number | null>(null);
 
@@ -211,20 +212,24 @@ export default function App() {
       : "idle";
 
   async function handlePrimaryAction() {
+    if (submitting) return;
     setErrorMsg(null);
+    if (!isConnectedOrRetrying && (!cfg.username.trim() || !cfg.password)) {
+      setTab("settings");
+      showToast("请先填写学号和密码");
+      return;
+    }
+    setSubmitting(true);
     try {
       if (isConnectedOrRetrying) {
         await invoke("logout");
       } else {
-        if (!cfg.username.trim() || !cfg.password) {
-          setTab("settings");
-          showToast("请先填写学号和密码");
-          return;
-        }
         await invoke("login", { cfg });
       }
     } catch (e) {
       setErrorMsg(String(e));
+    } finally {
+      setSubmitting(false);
     }
   }
 
@@ -339,7 +344,7 @@ export default function App() {
   }
 
   function handleCredentialKeyDown(e: React.KeyboardEvent<HTMLInputElement>) {
-    if (e.key === "Enter" && !isBusy && !isConnectedOrRetrying) {
+    if (e.key === "Enter" && !isBusy && !submitting && !isConnectedOrRetrying) {
       e.preventDefault();
       handlePrimaryAction();
     }
@@ -376,7 +381,7 @@ export default function App() {
         </div>
         <button
           className={`btn ${isConnectedOrRetrying ? "btn-danger" : "btn-primary"}`}
-          disabled={isBusy}
+          disabled={isBusy || submitting}
           onClick={handlePrimaryAction}
         >
           {isConnectedOrRetrying
@@ -809,7 +814,7 @@ export default function App() {
       )}
 
       <div className="footer">
-        <span>Dr.Lite v1.7.2</span>
+        <span>Dr.Lite v1.7.3</span>
         <span>by QueYuuuu</span>
       </div>
 

@@ -1,6 +1,6 @@
 [package]
 name = "drcom-client"
-version = "1.7.2"
+version = "1.7.3"
 description = "Dr.Lite - 基于 Dr.COM 优化的轻量客户端"
 authors = ["QueYuuuu"]
 edition = "2021"
@@ -18,7 +18,7 @@ tauri-build = { version = "2", features = [] }
 
 [dependencies]
 tauri = { version = "2", features = ["tray-icon", "image-png"] }
-tokio = { version = "1", features = ["full"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time", "io-util"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 md-5 = "0.10"
@@ -28,7 +28,6 @@ base64 = "0.22"
 rand = "0.8"
 chrono = { version = "0.4", features = ["clock"] }
 thiserror = "2"
-tracing = "0.1"
 dirs = "5"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
 windows-sys = { version = "0.59", features = [

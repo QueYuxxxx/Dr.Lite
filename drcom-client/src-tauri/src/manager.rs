@@ -276,6 +276,7 @@ impl<P: AuthProvider, N: NetChecker, S: EventSink> ManagerActor<P, N, S> {
                 })
                 .await;
                 self.perform_login(&creds).await;
+                self.last_wall_clock = SystemTime::now();
             }
             ManagerCmd::Logout => {
                 self.auto_reconnect = false;
@@ -687,6 +688,7 @@ impl<P: AuthProvider, N: NetChecker, S: EventSink> ManagerActor<P, N, S> {
             }
             _ => {}
         }
+        self.last_wall_clock = SystemTime::now();
     }
 
     async fn on_ui_tick(&mut self) {
@@ -773,6 +775,7 @@ impl<P: AuthProvider, N: NetChecker, S: EventSink> ManagerActor<P, N, S> {
 
                     self.is_reconnecting_login = true;
                     self.perform_login(&creds).await;
+                    self.last_wall_clock = SystemTime::now();
                 }
             }
         }

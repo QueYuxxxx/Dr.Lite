@@ -32,7 +32,7 @@ struct AppState {
 
 struct TauriSink {
     app: AppHandle,
-    last_tray_key: std::sync::Mutex<Option<(ConnectionState, Option<String>, u32)>>,
+    last_tray_key: std::sync::Mutex<Option<(ConnectionState, String, Option<String>, u32)>>,
 }
 
 impl EventSink for TauriSink {
@@ -40,6 +40,7 @@ impl EventSink for TauriSink {
         let _ = self.app.emit("state-changed", snapshot);
         let next_key = (
             snapshot.state.clone(),
+            snapshot.status_text.clone(),
             snapshot.active_mode.clone(),
             snapshot.reconnect_count,
         );

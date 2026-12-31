@@ -1,7 +1,7 @@
 {
-    "download_url": "http://47.94.128.62/drlite/DrLite-v1.7.2.exe",
-    "sha256": "bde097c64b09d3c3fc8c91fc47ce7dc8b30809b9febc3c4ef69e73233aee8a2c",
-    "github_url": "https://github.com/QueYuxxxx/Dr.Lite/releases/tag/v1.7.2",
-    "version": "1.7.2",
-    "notes": "自动选网卡过滤 Radmin VPN / Clash TUN / USB 共享等虚拟网卡，并修复注销与首轮保活拒认、关闭自动重连后探测失败等边缘逻辑"
+    "download_url": "http://47.94.128.62/drlite/DrLite-v1.7.3.exe",
+    "sha256": "9d61db8ffd5196669e1857fa1e021a66a802e5dd9cc8a9673a7ca18d522a8aea",
+    "github_url": "https://github.com/QueYuxxxx/Dr.Lite/releases/tag/v1.7.3",
+    "version": "1.7.3",
+    "notes": "修复长耗时登录探测误报休眠唤醒、托盘提示文案同步滞后与登录按钮防连点，精简 Tokio/冗余依赖并优化 CI 发布清单"
 }
